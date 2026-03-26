@@ -1,18 +1,13 @@
 FROM ubuntu:24.04
 
-# Avoid interactive prompts during install
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Base tooling: git, curl, build essentials
+# Base tooling
 RUN apt-get update && apt-get install -y \
-    git \
-    curl \
-    ca-certificates \
-    build-essential \
-    jq \
+    git curl ca-certificates build-essential jq unzip python3 \
     && rm -rf /var/lib/apt/lists/*
 
-# Node.js (LTS)
+# Node.js LTS
 RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/*
@@ -21,11 +16,49 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 ENV PATH="/root/.cargo/bin:${PATH}"
 
-# Workspace directory
-RUN mkdir -p /workspace
+# Docker CLI (for building images inside agent if DinD is available)
+RUN curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /usr/share/keyrings/docker.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu noble stable" \
+       > /etc/apt/sources.list.d/docker.list \
+    && apt-get update && apt-get install -y docker-ce-cli \
+    && rm -rf /var/lib/apt/lists/*
+
+# kubectl
+RUN curl -fsSL "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/$(dpkg --print-architecture)/kubectl" \
+    -o /usr/local/bin/kubectl && chmod +x /usr/local/bin/kubectl
+
+# Helm
+RUN curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+
+# GitHub CLI
+RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+    | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+       > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update && apt-get install -y gh \
+    && rm -rf /var/lib/apt/lists/*
+
+# NATS CLI
+RUN ARCH=$(dpkg --print-architecture) && \
+    curl -fsSL "https://github.com/nats-io/natscli/releases/download/v0.1.6/nats-0.1.6-linux-${ARCH}.zip" \
+    -o /tmp/nats.zip 2>/dev/null || \
+    curl -fsSL "https://github.com/nats-io/natscli/releases/download/v0.1.6/nats-0.1.6-linux-amd64.zip" \
+    -o /tmp/nats.zip \
+    && unzip /tmp/nats.zip -d /tmp/nats \
+    && mv /tmp/nats/nats-*/nats /usr/local/bin/nats \
+    && rm -rf /tmp/nats /tmp/nats.zip
+
+# Claude CLI (claude-code)
+RUN npm install -g @anthropic-ai/claude-code
+
+# Git config for commits
+RUN git config --global user.email "agent@clutter.local" \
+    && git config --global user.name "Clutter Agent" \
+    && git config --global credential.helper store
+
+RUN mkdir -p /workspace /charts
 WORKDIR /workspace
 
-# Copy agent runner
 COPY agent-runner.sh /usr/local/bin/agent-runner
 RUN chmod +x /usr/local/bin/agent-runner
 
