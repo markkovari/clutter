@@ -1,0 +1,36 @@
+# Values for https://github.com/markkovari/ngrx-todo
+# Angular 17 + NgRx SPA — build produces static files served by nginx
+
+app:
+  name: ngrx-todo
+  image:
+    repository: ""        # filled at runtime by agent: e.g. localhost:5000/ngrx-todo
+    tag: ""               # filled at runtime: git SHA
+    pullPolicy: IfNotPresent
+  port: 80
+  env:
+    NODE_ENV: production
+
+test:
+  enabled: true
+  command:
+    - "npm"
+    - "test"
+    - "--"
+    - "--watch=false"
+    - "--browsers=ChromeHeadless"
+    - "--no-progress"
+
+resources:
+  requests:
+    cpu: 200m
+    memory: 512Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+postgresql:
+  enabled: false
+
+redis:
+  enabled: false

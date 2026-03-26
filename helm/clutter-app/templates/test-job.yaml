@@ -1,0 +1,28 @@
+{{- if .Values.test.enabled }}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: "{{ .Release.Name }}-test"
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  restartPolicy: Never
+  containers:
+    - name: test
+      image: "{{ if .Values.test.image.repository }}{{ .Values.test.image.repository }}:{{ .Values.test.image.tag }}{{ else }}{{ .Values.app.image.repository }}:{{ .Values.app.image.tag }}{{ end }}"
+      command: {{ .Values.test.command | toJson }}
+      env:
+        {{- range $k, $v := .Values.app.env }}
+        - name: {{ $k }}
+          value: {{ $v | quote }}
+        {{- end }}
+        {{- if .Values.postgresql.enabled }}
+        - name: DATABASE_URL
+          value: "postgresql://{{ .Values.postgresql.auth.username }}:{{ .Values.postgresql.auth.password }}@{{ .Release.Name }}-postgresql/{{ .Values.postgresql.auth.database }}"
+        {{- end }}
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+{{- end }}

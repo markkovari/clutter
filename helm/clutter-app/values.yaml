@@ -1,0 +1,40 @@
+# Default values — override per-agent via -f values/<app>.yaml
+
+app:
+  name: app
+  image:
+    repository: ""       # set per deployment
+    tag: latest
+    pullPolicy: IfNotPresent
+  replicas: 1
+  port: 8080
+  env: {}                # key: value env vars injected into container
+
+# Test job — runs after deploy, exit 0 = pass
+test:
+  enabled: true
+  image:
+    repository: ""       # same as app.image by default if empty
+    tag: latest
+  command: ["echo", "no tests configured"]
+  # override with e.g. ["npm", "test", "--", "--watchAll=false"]
+
+# Optional dependencies
+postgresql:
+  enabled: false
+  auth:
+    database: app
+    username: app
+    password: app
+
+redis:
+  enabled: false
+
+# Resource limits per pod (Phase 4 resource awareness)
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "2"
+    memory: 2Gi
