@@ -1,0 +1,26 @@
+services:
+  nats:
+    image: nats:2.10-alpine
+    command: ["--jetstream", "--store_dir", "/data"]
+    ports:
+      - "4222:4222"
+      - "8222:8222"  # monitoring
+    volumes:
+      - nats-data:/data
+
+  surrealdb:
+    image: surrealdb/surrealdb:v2
+    command: ["start", "--user", "root", "--pass", "root", "surrealkv://data/clutter.db"]
+    ports:
+      - "8000:8000"
+    volumes:
+      - surreal-data:/data
+
+  # Phase 3: build-cache volume for shared Cargo/npm deps across agent containers
+  # Mount with: -v cargo-cache:/root/.cargo/registry on each agent container
+
+volumes:
+  nats-data:
+  surreal-data:
+  cargo-cache:    # Phase 4: shared Cargo registry cache
+  npm-cache:      # Phase 4: shared npm cache
