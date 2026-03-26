@@ -1,0 +1,237 @@
+use std::sync::Arc;
+
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, Query, State,
+    },
+    http::StatusCode,
+    response::{IntoResponse, Json},
+    routing::{get, patch, post},
+    Router,
+};
+use serde::{Deserialize, Serialize};
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
+use tower_http::cors::CorsLayer;
+use tracing::info;
+
+use crate::broadcast::{Broadcaster, WsEvent};
+use crate::store::EventStore;
+use crate::tasks::Task;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub store: Arc<EventStore>,
+    pub broadcaster: Broadcaster,
+}
+
+pub async fn serve(store: Arc<EventStore>, broadcaster: Broadcaster, port: u16) -> anyhow::Result<()> {
+    let state = AppState { store, broadcaster };
+
+    let app = Router::new()
+        // Dashboard WebSocket — browser connects here for live events
+        .route("/ws", get(ws_handler))
+        // Task queue
+        .route("/api/tasks", get(list_tasks).post(create_task))
+        .route("/api/tasks/:id", patch(patch_task))
+        // Events
+        .route("/api/events", get(list_events))
+        .route("/api/events/failures", get(list_failures))
+        // Knowledge search
+        .route("/api/knowledge/search", get(search_knowledge))
+        // Conversation ingest — called by agent runner
+        .route("/api/conversation", post(ingest_conversation))
+        // Health
+        .route("/api/health", get(health))
+        .layer(CorsLayer::permissive())
+        .with_state(state);
+
+    let addr = format!("0.0.0.0:{port}");
+    info!(addr = %addr, "Dashboard API + WebSocket listening");
+
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to bind port {port}: {e}"))?;
+
+    axum::serve(listener, app)
+        .await
+        .map_err(|e| anyhow::anyhow!("Server error: {e}"))?;
+
+    Ok(())
+}
+
+// ── WebSocket ─────────────────────────────────────────────────────────────────
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, state.broadcaster))
+}
+
+async fn handle_ws(mut socket: WebSocket, broadcaster: Broadcaster) {
+    let mut rx = BroadcastStream::new(broadcaster.subscribe());
+    while let Some(Ok(event)) = rx.next().await {
+        let msg = match serde_json::to_string(&event) {
+            Ok(s) => Message::Text(s.into()),
+            Err(_) => continue,
+        };
+        if socket.send(msg).await.is_err() {
+            break;
+        }
+    }
+}
+
+// ── Conversation ingest ───────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct ConversationTurn {
+    agent_id: String,
+    task_id: String,
+    role: String,
+    content: String,
+    timestamp: String,
+}
+
+async fn ingest_conversation(
+    State(state): State<AppState>,
+    Json(turn): Json<ConversationTurn>,
+) -> StatusCode {
+    let _ = state.broadcaster.send(WsEvent::ConversationTurn {
+        agent_id: turn.agent_id,
+        task_id: turn.task_id,
+        role: turn.role,
+        content: turn.content,
+        timestamp: turn.timestamp,
+    });
+    StatusCode::ACCEPTED
+}
+
+// ── Tasks ─────────────────────────────────────────────────────────────────────
+
+async fn list_tasks(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<Task>>, (StatusCode, String)> {
+    state
+        .store
+        .list_tasks(None)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct CreateTaskBody {
+    description: String,
+}
+
+async fn create_task(
+    State(state): State<AppState>,
+    Json(body): Json<CreateTaskBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let task = Task::new(body.description);
+    let id = state
+        .store
+        .create_task(&task)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({"id": id})))
+}
+
+#[derive(Deserialize)]
+struct PatchTaskBody {
+    pr_url: Option<String>,
+    branch_name: Option<String>,
+}
+
+async fn patch_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<PatchTaskBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    state
+        .store
+        .complete_task(
+            &id,
+            None,
+            body.branch_name.as_deref(),
+            body.pr_url.as_deref(),
+        )
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let _ = state.broadcaster.send(WsEvent::TaskUpdate {
+        task_id: id,
+        status: "done".into(),
+        pr_url: body.pr_url,
+        branch_name: body.branch_name,
+    });
+
+    Ok(StatusCode::OK)
+}
+
+// ── Events ────────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct EventQuery {
+    agent: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_events(
+    State(state): State<AppState>,
+    Query(q): Query<EventQuery>,
+) -> Result<Json<Vec<crate::events::PipelineEvent>>, (StatusCode, String)> {
+    let limit = q.limit.unwrap_or(50);
+    let events = if let Some(agent) = q.agent {
+        state.store.get_agent_events(&agent, limit).await
+    } else {
+        state.store.get_all_events(limit).await
+    };
+    events
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn list_failures(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::events::PipelineEvent>>, (StatusCode, String)> {
+    state
+        .store
+        .get_recent_failures(24)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+// ── Knowledge ─────────────────────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct KnowledgeQuery {
+    q: String,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct KnowledgeResult {
+    content: String,
+    source: String,
+    tags: Vec<String>,
+}
+
+async fn search_knowledge(
+    State(state): State<AppState>,
+    Query(q): Query<KnowledgeQuery>,
+) -> Result<Json<Vec<crate::store::KnowledgeChunk>>, (StatusCode, String)> {
+    state
+        .store
+        .search_knowledge(&q.q, q.limit.unwrap_or(5))
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({"status": "ok"}))
+}
