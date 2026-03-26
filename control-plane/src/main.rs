@@ -27,6 +27,10 @@ struct Cli {
     /// Poll interval in seconds
     #[arg(long, default_value = "2")]
     poll_interval: u64,
+
+    /// Volume mounts (host:container format, can be repeated)
+    #[arg(long, short = 'v')]
+    volume: Vec<String>,
 }
 
 #[tokio::main]
@@ -42,7 +46,7 @@ async fn main() -> Result<()> {
 
     info!(image = %cli.image, repo = %cli.repo, "Starting agent");
 
-    let container = AgentContainer::start(&cli.image, &cli.repo, &cli.name).await?;
+    let container = AgentContainer::start(&cli.image, &cli.repo, &cli.name, &cli.volume).await?;
 
     let result = poll_loop(&container, Duration::from_secs(cli.poll_interval)).await;
 
