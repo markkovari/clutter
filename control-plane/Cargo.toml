@@ -8,9 +8,22 @@ tokio = { version = "1", features = ["full"] }
 bollard = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tar = "0.4"
 futures-util = "0.3"
+async-nats = "0.38"
+surrealdb = { version = "2", features = ["kv-mem"] }
+chrono = { version = "0.4", features = ["serde"] }
+axum = { version = "0.7", features = ["ws"] }
+tower-http = { version = "0.5", features = ["cors", "fs"] }
+tokio-tungstenite = "0.21"
+
+# Kubernetes
+kube = { version = "0.97", features = ["runtime", "derive"] }
+k8s-openapi = { version = "0.23", features = ["v1_31"] }
+
+# Broadcast channel for dashboard WebSocket
+tokio-stream = { version = "0.1", features = ["sync"] }
