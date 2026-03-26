@@ -20,7 +20,7 @@ impl AgentContainer {
     /// - `image`: Docker image name (e.g., "clutter-agent:latest")
     /// - `repo_url`: Git URL the agent will clone
     /// - `name`: Container name for identification
-    pub async fn start(image: &str, repo_url: &str, name: &str, volumes: &[String]) -> Result<Self> {
+    pub async fn start(image: &str, repo_url: &str, name: &str, volumes: &[String], extra_env: &[String]) -> Result<Self> {
         let docker =
             Docker::connect_with_local_defaults().context("Failed to connect to Docker daemon")?;
 
@@ -33,9 +33,12 @@ impl AgentContainer {
         // Parse volume mounts: "host:container" or "host:container:ro"
         let binds: Vec<String> = volumes.to_vec();
 
+        let mut env = vec![format!("REPO_URL={}", repo_url)];
+        env.extend(extra_env.iter().cloned());
+
         let config = Config {
             image: Some(image.to_string()),
-            env: Some(vec![format!("REPO_URL={}", repo_url)]),
+            env: Some(env),
             host_config: Some(bollard::models::HostConfig {
                 binds: if binds.is_empty() { None } else { Some(binds) },
                 ..Default::default()

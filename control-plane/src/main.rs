@@ -1,36 +1,232 @@
+mod broadcast;
+mod conflicts;
+mod dashboard;
 mod docker;
+mod events;
+mod nats;
+mod pr;
 mod state;
+mod store;
+mod tasks;
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
+use crate::broadcast::{new_broadcaster, Broadcaster};
+use crate::conflicts::ConflictTracker;
 use crate::docker::AgentContainer;
 use crate::state::{AgentStatus, StepStatus};
+use crate::store::EventStore;
+use crate::tasks::{Task, TaskStatus};
 
 #[derive(Parser)]
 #[command(name = "clutter", about = "Parallel Agent Orchestration Control Plane")]
 struct Cli {
-    /// Docker image to use for the agent container
-    #[arg(long, default_value = "clutter-agent:latest")]
-    image: String,
+    #[command(subcommand)]
+    command: Commands,
+}
 
-    /// Git repository URL for the agent to clone
-    #[arg(long)]
-    repo: String,
+#[derive(Subcommand)]
+enum Commands {
+    /// Run a single agent container and monitor its progress (Phase 1/2)
+    Run {
+        /// Docker image to use for the agent container
+        #[arg(long, default_value = "clutter-agent:latest")]
+        image: String,
 
-    /// Container name
-    #[arg(long, default_value = "clutter-agent-1")]
-    name: String,
+        /// Git repository URL for the agent to clone
+        #[arg(long)]
+        repo: String,
 
-    /// Poll interval in seconds
-    #[arg(long, default_value = "2")]
-    poll_interval: u64,
+        /// Container name
+        #[arg(long, default_value = "clutter-agent-1")]
+        name: String,
 
-    /// Volume mounts (host:container format, can be repeated)
-    #[arg(long, short = 'v')]
-    volume: Vec<String>,
+        /// Poll interval in seconds
+        #[arg(long, default_value = "2")]
+        poll_interval: u64,
+
+        /// Volume mounts (host:container format, can be repeated)
+        #[arg(long, short = 'v')]
+        volume: Vec<String>,
+
+        /// NATS server URL (enables event streaming)
+        #[arg(long, env = "NATS_URL")]
+        nats_url: Option<String>,
+
+        /// SurrealDB URL (enables event persistence)
+        #[arg(long, env = "SURREAL_URL", default_value = "ws://localhost:8000")]
+        surreal_url: String,
+
+        /// SurrealDB user
+        #[arg(long, env = "SURREAL_USER", default_value = "root")]
+        surreal_user: String,
+
+        /// SurrealDB password
+        #[arg(long, env = "SURREAL_PASS", default_value = "root")]
+        surreal_pass: String,
+    },
+
+    /// Phase 3: Run multiple agents pulling from a shared task queue
+    Swarm {
+        /// Docker image for agent containers
+        #[arg(long, default_value = "clutter-agent:latest")]
+        image: String,
+
+        /// Git repository URL agents will clone
+        #[arg(long)]
+        repo: String,
+
+        /// Number of parallel agents to run
+        #[arg(long, default_value = "3")]
+        agents: usize,
+
+        /// Poll interval in seconds
+        #[arg(long, default_value = "2")]
+        poll_interval: u64,
+
+        /// Shared volume mounts for build cache (host:container, repeatable)
+        #[arg(long, short = 'v')]
+        volume: Vec<String>,
+
+        /// NATS server URL
+        #[arg(long, env = "NATS_URL", default_value = "nats://localhost:4222")]
+        nats_url: String,
+
+        /// SurrealDB URL
+        #[arg(long, env = "SURREAL_URL", default_value = "ws://localhost:8000")]
+        surreal_url: String,
+
+        #[arg(long, env = "SURREAL_USER", default_value = "root")]
+        surreal_user: String,
+
+        #[arg(long, env = "SURREAL_PASS", default_value = "root")]
+        surreal_pass: String,
+
+        /// GitHub base branch for PRs (empty disables PR creation)
+        #[arg(long, default_value = "main")]
+        base_branch: String,
+
+        /// Phase 4: CPU usage ceiling (0–100). Swarm won't spawn agents above this.
+        #[arg(long, default_value = "80")]
+        max_cpu_pct: u64,
+    },
+
+    /// Query stored events (Phase 2)
+    Query {
+        #[command(subcommand)]
+        query: QueryCommands,
+
+        #[arg(long, env = "SURREAL_URL", default_value = "ws://localhost:8000")]
+        surreal_url: String,
+
+        #[arg(long, env = "SURREAL_USER", default_value = "root")]
+        surreal_user: String,
+
+        #[arg(long, env = "SURREAL_PASS", default_value = "root")]
+        surreal_pass: String,
+    },
+
+    /// Phase 3: Manage the task queue
+    Tasks {
+        #[command(subcommand)]
+        task_cmd: TaskCommands,
+
+        #[arg(long, env = "SURREAL_URL", default_value = "ws://localhost:8000")]
+        surreal_url: String,
+
+        #[arg(long, env = "SURREAL_USER", default_value = "root")]
+        surreal_user: String,
+
+        #[arg(long, env = "SURREAL_PASS", default_value = "root")]
+        surreal_pass: String,
+    },
+
+    /// Phase 3: Start the dashboard API server
+    Serve {
+        /// Port for the HTTP API
+        #[arg(long, default_value = "3001")]
+        port: u16,
+
+        #[arg(long, env = "SURREAL_URL", default_value = "ws://localhost:8000")]
+        surreal_url: String,
+
+        #[arg(long, env = "SURREAL_USER", default_value = "root")]
+        surreal_user: String,
+
+        #[arg(long, env = "SURREAL_PASS", default_value = "root")]
+        surreal_pass: String,
+    },
+
+    /// Phase 3: Query the knowledge layer
+    Knowledge {
+        #[command(subcommand)]
+        knowledge_cmd: KnowledgeCommands,
+
+        #[arg(long, env = "SURREAL_URL", default_value = "ws://localhost:8000")]
+        surreal_url: String,
+
+        #[arg(long, env = "SURREAL_USER", default_value = "root")]
+        surreal_user: String,
+
+        #[arg(long, env = "SURREAL_PASS", default_value = "root")]
+        surreal_pass: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum QueryCommands {
+    Status {
+        #[arg(long, default_value = "agent-1")]
+        agent: String,
+        #[arg(long, default_value = "10")]
+        limit: usize,
+    },
+    Failures {
+        #[arg(long, default_value = "24")]
+        hours: u64,
+    },
+    All {
+        #[arg(long, default_value = "50")]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum TaskCommands {
+    /// Add a new task to the queue
+    Add {
+        /// Task description
+        description: String,
+    },
+    /// List all tasks (optionally filter by status)
+    List {
+        /// Filter: open | claimed | in_progress | done | failed
+        #[arg(long)]
+        status: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum KnowledgeCommands {
+    /// Search the knowledge layer
+    Search {
+        query: String,
+        #[arg(long, default_value = "5")]
+        limit: usize,
+    },
+    /// Store a knowledge chunk manually
+    Store {
+        content: String,
+        #[arg(long, default_value = "manual")]
+        source: String,
+        #[arg(long)]
+        tag: Vec<String>,
+    },
 }
 
 #[tokio::main]
@@ -44,19 +240,323 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    info!(image = %cli.image, repo = %cli.repo, "Starting agent");
+    match cli.command {
+        // ── Phase 1/2: single agent run ───────────────────────────────────────
+        Commands::Run {
+            image,
+            repo,
+            name,
+            poll_interval,
+            volume,
+            nats_url,
+            surreal_url,
+            surreal_user,
+            surreal_pass,
+        } => {
+            if let Some(ref nats_url) = nats_url {
+                let store =
+                    EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?;
+                let nats_url = nats_url.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = crate::nats::subscribe_and_store(&nats_url, store).await {
+                        error!("NATS subscriber error: {e}");
+                    }
+                });
+            }
 
-    let container = AgentContainer::start(&cli.image, &cli.repo, &cli.name, &cli.volume).await?;
+            let mut env_extra = Vec::new();
+            if let Some(ref nats_url) = nats_url {
+                env_extra.push(format!("NATS_URL={nats_url}"));
+            }
 
-    let result = poll_loop(&container, Duration::from_secs(cli.poll_interval)).await;
+            info!(image = %image, repo = %repo, "Starting agent");
+            let container =
+                AgentContainer::start(&image, &repo, &name, &volume, &env_extra).await?;
+            let result = poll_loop(&container, Duration::from_secs(poll_interval)).await;
+            if let Err(e) = container.cleanup().await {
+                warn!("Cleanup failed: {e}");
+            }
+            result
+        }
 
-    // Always attempt cleanup
-    if let Err(e) = container.cleanup().await {
-        warn!("Cleanup failed: {e}");
+        // ── Phase 3/4: swarm ──────────────────────────────────────────────────
+        Commands::Swarm {
+            image,
+            repo,
+            agents: agent_count,
+            poll_interval,
+            volume,
+            nats_url,
+            surreal_url,
+            surreal_user,
+            surreal_pass,
+            base_branch,
+            max_cpu_pct,
+        } => {
+            let store = Arc::new(
+                EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?,
+            );
+
+            // Start NATS subscriber
+            {
+                let store_clone = Arc::clone(&store);
+                let nats_url_clone = nats_url.clone();
+                tokio::spawn(async move {
+                    // We need an owned EventStore — clone not feasible without Arc<Mutex<>>
+                    // so create a second connection for the subscriber
+                    if let Ok(sub_store) =
+                        EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await
+                    {
+                        let _ = store_clone; // keep borrow alive
+                        if let Err(e) =
+                            crate::nats::subscribe_and_store(&nats_url_clone, sub_store).await
+                        {
+                            error!("NATS subscriber error: {e}");
+                        }
+                    }
+                });
+            }
+
+            let broadcaster = new_broadcaster();
+            let conflict_tracker = Arc::new(Mutex::new(ConflictTracker::new()));
+            let poll = Duration::from_secs(poll_interval);
+            let volumes = Arc::new(volume);
+            let image = Arc::new(image);
+            let repo = Arc::new(repo);
+            let nats_url = Arc::new(nats_url);
+            let base_branch = Arc::new(base_branch);
+
+            info!(agents = agent_count, "Starting swarm");
+
+            // Spawn up to `agent_count` workers; each worker loops claiming tasks
+            let mut handles = Vec::new();
+            for idx in 0..agent_count {
+                let store = Arc::clone(&store);
+                let tracker = Arc::clone(&conflict_tracker);
+                let volumes = Arc::clone(&volumes);
+                let image = Arc::clone(&image);
+                let repo = Arc::clone(&repo);
+                let nats_url = Arc::clone(&nats_url);
+                let base_branch = Arc::clone(&base_branch);
+                let broadcaster = broadcaster.clone();
+
+                let handle = tokio::spawn(async move {
+                    let agent_id = format!("agent-{}", idx + 1);
+                    agent_worker(
+                        &agent_id,
+                        &image,
+                        &repo,
+                        &volumes,
+                        &nats_url,
+                        &base_branch,
+                        store,
+                        tracker,
+                        broadcaster,
+                        poll,
+                        max_cpu_pct,
+                    )
+                    .await;
+                });
+                handles.push(handle);
+            }
+
+            for h in handles {
+                let _ = h.await;
+            }
+
+            info!("Swarm completed — all agents finished");
+            Ok(())
+        }
+
+        // ── Phase 2: event queries ────────────────────────────────────────────
+        Commands::Query {
+            query,
+            surreal_url,
+            surreal_user,
+            surreal_pass,
+        } => {
+            let store = EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?;
+
+            match query {
+                QueryCommands::Status { agent, limit } => {
+                    let events = store.get_agent_events(&agent, limit).await?;
+                    if events.is_empty() {
+                        println!("No events found for agent '{agent}'");
+                    } else {
+                        println!("Events for agent '{agent}' (most recent first):");
+                        for event in &events {
+                            let err = event
+                                .error
+                                .as_deref()
+                                .map(|e| format!(" -- {e}"))
+                                .unwrap_or_default();
+                            println!(
+                                "  [{status}] {stage} @ {ts}{err}",
+                                status = event.status,
+                                stage = event.stage,
+                                ts = event.timestamp.format("%H:%M:%S"),
+                            );
+                        }
+                    }
+                }
+
+                QueryCommands::Failures { hours } => {
+                    let events = store.get_recent_failures(hours).await?;
+                    if events.is_empty() {
+                        println!("No failures in the last {hours}h");
+                    } else {
+                        println!("Failures in the last {hours}h:");
+                        for event in &events {
+                            let err = event
+                                .error
+                                .as_deref()
+                                .map(|e| format!(" -- {e}"))
+                                .unwrap_or_default();
+                            println!(
+                                "  [{agent}] {stage} @ {ts}{err}",
+                                agent = event.agent_id,
+                                stage = event.stage,
+                                ts = event.timestamp.format("%H:%M:%S"),
+                            );
+                        }
+                    }
+                }
+
+                QueryCommands::All { limit } => {
+                    let events = store.get_all_events(limit).await?;
+                    if events.is_empty() {
+                        println!("No events found");
+                    } else {
+                        for event in &events {
+                            let err = event
+                                .error
+                                .as_deref()
+                                .map(|e| format!(" -- {e}"))
+                                .unwrap_or_default();
+                            println!(
+                                "[{agent}] [{status}] {stage} @ {ts}{err}",
+                                agent = event.agent_id,
+                                status = event.status,
+                                stage = event.stage,
+                                ts = event.timestamp.format("%H:%M:%S"),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        // ── Phase 3: dashboard server ─────────────────────────────────────────
+        Commands::Serve {
+            port,
+            surreal_url,
+            surreal_user,
+            surreal_pass,
+        } => {
+            let store = Arc::new(
+                EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?,
+            );
+            let broadcaster = new_broadcaster();
+            dashboard::serve(store, broadcaster, port).await
+        }
+
+        // ── Phase 3: task queue management ────────────────────────────────────
+        Commands::Tasks {
+            task_cmd,
+            surreal_url,
+            surreal_user,
+            surreal_pass,
+        } => {
+            let store = EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?;
+
+            match task_cmd {
+                TaskCommands::Add { description } => {
+                    let task = Task::new(&description);
+                    let id = store.create_task(&task).await?;
+                    println!("Task created: {id}");
+                    println!("  {description}");
+                }
+
+                TaskCommands::List { status } => {
+                    let filter = status.as_deref().and_then(|s| match s {
+                        "open" => Some(TaskStatus::Open),
+                        "claimed" => Some(TaskStatus::Claimed),
+                        "in_progress" => Some(TaskStatus::InProgress),
+                        "done" => Some(TaskStatus::Done),
+                        "failed" => Some(TaskStatus::Failed),
+                        _ => None,
+                    });
+
+                    let tasks = store.list_tasks(filter.as_ref()).await?;
+                    if tasks.is_empty() {
+                        println!("No tasks found");
+                    } else {
+                        println!("{:<12} {:<15} {}", "STATUS", "CLAIMED BY", "DESCRIPTION");
+                        println!("{}", "-".repeat(60));
+                        for t in &tasks {
+                            let claimed = t
+                                .claimed_by
+                                .as_deref()
+                                .unwrap_or("-");
+                            let pr = t
+                                .pr_url
+                                .as_deref()
+                                .map(|u| format!(" [PR: {u}]"))
+                                .unwrap_or_default();
+                            println!(
+                                "{:<12} {:<15} {}{}",
+                                t.status, claimed, t.description, pr
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        // ── Phase 3: knowledge layer ──────────────────────────────────────────
+        Commands::Knowledge {
+            knowledge_cmd,
+            surreal_url,
+            surreal_user,
+            surreal_pass,
+        } => {
+            let store = EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?;
+
+            match knowledge_cmd {
+                KnowledgeCommands::Search { query, limit } => {
+                    let results = store.search_knowledge(&query, limit).await?;
+                    if results.is_empty() {
+                        println!("No knowledge found for '{query}'");
+                    } else {
+                        println!("Knowledge results for '{query}':");
+                        for chunk in &results {
+                            let tags = chunk.tags.join(", ");
+                            println!("  [{}] {}", chunk.source, chunk.content);
+                            if !tags.is_empty() {
+                                println!("    tags: {tags}");
+                            }
+                        }
+                    }
+                }
+
+                KnowledgeCommands::Store {
+                    content,
+                    source,
+                    tag,
+                } => {
+                    let tags: Vec<&str> = tag.iter().map(|s| s.as_str()).collect();
+                    store.store_knowledge(&content, &source, &tags).await?;
+                    println!("Knowledge stored from source '{source}'");
+                }
+            }
+            Ok(())
+        }
     }
-
-    result
 }
+
+// ── Phase 1/2 poll loop ───────────────────────────────────────────────────────
 
 async fn poll_loop(container: &AgentContainer, interval: Duration) -> Result<()> {
     let mut last_step_count = 0;
@@ -68,7 +568,6 @@ async fn poll_loop(container: &AgentContainer, interval: Duration) -> Result<()>
 
         match container.read_state().await {
             Ok(Some(state)) => {
-                // Print new steps since last poll
                 for step in state.steps.iter().skip(last_step_count) {
                     let icon = match step.status {
                         StepStatus::Success => "+",
@@ -86,7 +585,6 @@ async fn poll_loop(container: &AgentContainer, interval: Duration) -> Result<()>
                         .duration_secs
                         .map(|d| format!(" ({d:.1}s)"))
                         .unwrap_or_default();
-
                     println!(
                         "[{icon}] {name} {status}{duration}{error}",
                         name = step.name,
@@ -121,10 +619,7 @@ async fn poll_loop(container: &AgentContainer, interval: Duration) -> Result<()>
                         );
                     }
                     AgentStatus::WaitingForInput => {
-                        info!(
-                            waiting_for = ?state.waiting_for,
-                            "Agent is waiting for input"
-                        );
+                        info!(waiting_for = ?state.waiting_for, "Agent is waiting for input");
                     }
                     _ => {}
                 }
@@ -145,4 +640,306 @@ async fn poll_loop(container: &AgentContainer, interval: Duration) -> Result<()>
             anyhow::bail!("Agent container exited unexpectedly");
         }
     }
+}
+
+// ── Phase 3: swarm worker ─────────────────────────────────────────────────────
+
+async fn agent_worker(
+    agent_id: &str,
+    image: &str,
+    repo: &str,
+    volumes: &[String],
+    nats_url: &str,
+    base_branch: &str,
+    store: Arc<EventStore>,
+    tracker: Arc<Mutex<ConflictTracker>>,
+    broadcaster: Broadcaster,
+    poll: Duration,
+    max_cpu_pct: u64,
+) {
+    loop {
+        // Phase 4: resource-aware — check CPU headroom before claiming
+        if let Some(pct) = system_cpu_usage().await {
+            if pct >= max_cpu_pct {
+                warn!(
+                    agent = %agent_id,
+                    cpu_pct = pct,
+                    max = max_cpu_pct,
+                    "CPU above threshold, waiting before claiming next task"
+                );
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                continue;
+            }
+        }
+
+        // Try to claim the next open task
+        let task = match store.claim_task(agent_id).await {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                info!(agent = %agent_id, "No open tasks, worker done");
+                return;
+            }
+            Err(e) => {
+                error!(agent = %agent_id, "Failed to claim task: {e}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+
+        let task_id = task.id.clone().unwrap_or_else(|| "unknown".to_string());
+        info!(agent = %agent_id, task = %task_id, desc = %task.description, "Claimed task");
+
+        // Broadcast that agent started a new task
+        let _ = broadcaster.send(crate::broadcast::WsEvent::AgentStatus {
+            agent_id: agent_id.to_string(),
+            status: "claimed".to_string(),
+            iteration: 0,
+            current_step: Some(task.description.clone()),
+        });
+
+        // Mark task in_progress
+        if let Err(e) = store.start_task(&task_id, agent_id).await {
+            warn!(agent = %agent_id, "Failed to mark task in_progress: {e}");
+        }
+
+        // Build branch name: agent-{id}-task-{slug}
+        let slug: String = task
+            .description
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '-' })
+            .take(40)
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let branch = format!("{agent_id}/{slug}");
+
+        // Container name must be unique
+        let container_name = format!("clutter-{agent_id}-{}", &task_id[..task_id.len().min(8)]);
+
+        // Pass task metadata into the container
+        let env_extra = vec![
+            format!("AGENT_ID={agent_id}"),
+            format!("TASK_ID={task_id}"),
+            format!("NATS_URL={nats_url}"),
+            format!("GIT_BRANCH={branch}"),
+        ];
+
+        let container = match AgentContainer::start(image, repo, &container_name, volumes, &env_extra).await {
+            Ok(c) => c,
+            Err(e) => {
+                error!(agent = %agent_id, task = %task_id, "Failed to start container: {e}");
+                let _ = store.fail_task(&task_id, &e.to_string()).await;
+                continue;
+            }
+        };
+
+        // Register agent as active (no files yet)
+        tracker.lock().await.update(agent_id, vec![]);
+
+        // Poll loop
+        let poll_result = poll_loop_swarm(&container, poll, agent_id, &tracker).await;
+
+        // Cleanup container
+        if let Err(e) = container.cleanup().await {
+            warn!(agent = %agent_id, "Container cleanup failed: {e}");
+        }
+        tracker.lock().await.remove(agent_id);
+
+        // Check for conflicts with other active agents
+        {
+            let t = tracker.lock().await;
+            for (a, b, files) in t.conflicts() {
+                warn!(
+                    "File conflict between {a} and {b}: {}",
+                    files.join(", ")
+                );
+            }
+        }
+
+        match poll_result {
+            Ok(()) => {
+                info!(agent = %agent_id, task = %task_id, "Task completed successfully");
+
+                // Attempt PR creation if base_branch is set
+                let pr_url: Option<String> = if !base_branch.is_empty() {
+                    info!(
+                        agent = %agent_id,
+                        branch = %branch,
+                        base = %base_branch,
+                        "PR creation requested (requires gh auth in container)"
+                    );
+                    None
+                } else {
+                    None
+                };
+
+                let _ = store
+                    .complete_task(
+                        &task_id,
+                        Some("Pipeline completed successfully"),
+                        Some(&branch),
+                        pr_url.as_deref(),
+                    )
+                    .await;
+
+                let _ = broadcaster.send(crate::broadcast::WsEvent::TaskUpdate {
+                    task_id: task_id.clone(),
+                    status: "done".to_string(),
+                    pr_url: pr_url.clone(),
+                    branch_name: Some(branch.clone()),
+                });
+
+                let _ = broadcaster.send(crate::broadcast::WsEvent::AgentStatus {
+                    agent_id: agent_id.to_string(),
+                    status: "idle".to_string(),
+                    iteration: 0,
+                    current_step: None,
+                });
+
+                // Store outcome in knowledge layer
+                let knowledge_content = format!(
+                    "Task '{}' completed successfully by {}. Branch: {}",
+                    task.description, agent_id, branch
+                );
+                let _ = store
+                    .store_knowledge(&knowledge_content, &task_id, &["task", "success"])
+                    .await;
+            }
+            Err(e) => {
+                error!(agent = %agent_id, task = %task_id, "Task failed: {e}");
+                let _ = store.fail_task(&task_id, &e.to_string()).await;
+
+                let _ = broadcaster.send(crate::broadcast::WsEvent::TaskUpdate {
+                    task_id: task_id.clone(),
+                    status: "failed".to_string(),
+                    pr_url: None,
+                    branch_name: Some(branch.clone()),
+                });
+
+                let _ = broadcaster.send(crate::broadcast::WsEvent::AgentStatus {
+                    agent_id: agent_id.to_string(),
+                    status: "idle".to_string(),
+                    iteration: 0,
+                    current_step: None,
+                });
+
+                // Store failure in knowledge layer so other agents can learn
+                let knowledge_content = format!(
+                    "Task '{}' FAILED on agent {}. Error: {}",
+                    task.description, agent_id, e
+                );
+                let _ = store
+                    .store_knowledge(&knowledge_content, &task_id, &["task", "failure"])
+                    .await;
+            }
+        }
+    }
+}
+
+/// Poll loop variant for swarm workers — also updates the conflict tracker with
+/// files the agent is currently modifying (detected from step names).
+async fn poll_loop_swarm(
+    container: &AgentContainer,
+    interval: Duration,
+    agent_id: &str,
+    tracker: &Arc<Mutex<ConflictTracker>>,
+) -> Result<()> {
+    let mut last_step_count = 0;
+
+    loop {
+        tokio::time::sleep(interval).await;
+
+        let running = container.is_running().await.unwrap_or(false);
+
+        match container.read_state().await {
+            Ok(Some(state)) => {
+                for step in state.steps.iter().skip(last_step_count) {
+                    let icon = match step.status {
+                        StepStatus::Success => "+",
+                        StepStatus::Failed => "!",
+                        StepStatus::Running => ">",
+                        StepStatus::Skipped => "-",
+                        StepStatus::Pending => ".",
+                    };
+                    info!(
+                        "[{agent_id}][{icon}] {} {} {}",
+                        step.name,
+                        step.status,
+                        step.error.as_deref().unwrap_or(""),
+                    );
+                }
+                last_step_count = state.steps.len();
+
+                // Update conflict tracker with step names as proxy for touched files
+                // (full file tracking would require git diff inside container — Phase 3+)
+                let touched: Vec<String> =
+                    state.steps.iter().map(|s| s.name.clone()).collect();
+                tracker.lock().await.update(agent_id, touched);
+
+                match state.status {
+                    AgentStatus::Done => return Ok(()),
+                    AgentStatus::Failed => {
+                        let err_msg = state
+                            .steps
+                            .iter()
+                            .rev()
+                            .find(|s| s.status == StepStatus::Failed)
+                            .and_then(|s| s.error.as_deref())
+                            .unwrap_or("unknown error");
+                        anyhow::bail!("Agent failed: {err_msg}");
+                    }
+                    AgentStatus::WaitingForInput => {
+                        info!(
+                            agent = %agent_id,
+                            waiting_for = ?state.waiting_for,
+                            "Agent waiting for input"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Ok(None) => {
+                if !running {
+                    anyhow::bail!("Container exited before writing state.json");
+                }
+            }
+            Err(e) => {
+                warn!(agent = %agent_id, "State read error: {e}");
+            }
+        }
+
+        if !running {
+            anyhow::bail!("Container exited unexpectedly");
+        }
+    }
+}
+
+// ── Phase 4: resource-aware scheduling ───────────────────────────────────────
+
+/// Returns the current system CPU usage percentage (0–100), or None if unavailable.
+/// Uses /proc/stat on Linux; falls back to None on macOS (where the swarm is dev-only).
+async fn system_cpu_usage() -> Option<u64> {
+    // Read /proc/stat if available (Linux inside Docker / CI)
+    let content = tokio::fs::read_to_string("/proc/stat").await.ok()?;
+    let line = content.lines().next()?; // "cpu  ..."
+    let nums: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse().ok())
+        .collect();
+
+    if nums.len() < 4 {
+        return None;
+    }
+
+    let idle = nums[3];
+    let total: u64 = nums.iter().sum();
+    if total == 0 {
+        return None;
+    }
+
+    // This is a point-in-time snapshot, not a delta — good enough for a soft ceiling
+    let used = total - idle;
+    Some((used * 100) / total)
 }
