@@ -1,0 +1,537 @@
+use anyhow::{Context, Result};
+use surrealdb::engine::any::Any;
+use surrealdb::opt::auth::Root;
+use surrealdb::Surreal;
+
+use crate::events::PipelineEvent;
+use crate::tasks::{Task, TaskStatus};
+
+pub struct EventStore {
+    db: Surreal<Any>,
+}
+
+impl EventStore {
+    /// Connect to SurrealDB and initialize the schema.
+    pub async fn connect(url: &str, user: &str, pass: &str) -> Result<Self> {
+        let db = surrealdb::engine::any::connect(url)
+            .await
+            .context("Failed to connect to SurrealDB")?;
+
+        db.signin(Root {
+            username: user,
+            password: pass,
+        })
+        .await
+        .context("Failed to sign in to SurrealDB")?;
+
+        db.use_ns("clutter")
+            .use_db("clutter")
+            .await
+            .context("Failed to select namespace/database")?;
+
+        Self::init_schema(&db).await?;
+
+        Ok(Self { db })
+    }
+
+    /// Connect to an in-memory SurrealDB instance (for testing).
+    pub async fn connect_memory() -> Result<Self> {
+        let db = surrealdb::engine::any::connect("mem://")
+            .await
+            .context("Failed to connect to in-memory SurrealDB")?;
+
+        // In-memory SurrealDB does not require signin
+        db.use_ns("clutter")
+            .use_db("clutter")
+            .await
+            .context("Failed to select namespace/database")?;
+
+        Self::init_schema(&db).await?;
+
+        Ok(Self { db })
+    }
+
+    async fn init_schema(db: &Surreal<Any>) -> Result<()> {
+        // Execute each statement individually — multi-statement batches in SurrealDB
+        // v2 return a response per statement; errors in later statements can be silently
+        // swallowed unless we check each result individually.
+        let stmts = [
+            "DEFINE TABLE IF NOT EXISTS events SCHEMAFULL",
+            "DEFINE FIELD IF NOT EXISTS agent_id ON events TYPE string",
+            "DEFINE FIELD IF NOT EXISTS task_id ON events TYPE string",
+            "DEFINE FIELD IF NOT EXISTS stage ON events TYPE string",
+            "DEFINE FIELD IF NOT EXISTS status ON events TYPE string",
+            "DEFINE FIELD IF NOT EXISTS error ON events TYPE option<string>",
+            "DEFINE FIELD IF NOT EXISTS timestamp ON events TYPE datetime",
+            "DEFINE TABLE IF NOT EXISTS tasks SCHEMAFULL",
+            "DEFINE FIELD IF NOT EXISTS description ON tasks TYPE string",
+            "DEFINE FIELD IF NOT EXISTS status ON tasks TYPE string",
+            "DEFINE FIELD IF NOT EXISTS claimed_by ON tasks TYPE option<string>",
+            "DEFINE FIELD IF NOT EXISTS result ON tasks TYPE option<string>",
+            "DEFINE FIELD IF NOT EXISTS branch_name ON tasks TYPE option<string>",
+            "DEFINE FIELD IF NOT EXISTS pr_url ON tasks TYPE option<string>",
+            "DEFINE FIELD IF NOT EXISTS created_at ON tasks TYPE datetime",
+            "DEFINE FIELD IF NOT EXISTS updated_at ON tasks TYPE datetime",
+            "DEFINE TABLE IF NOT EXISTS knowledge SCHEMAFULL",
+            "DEFINE FIELD IF NOT EXISTS content ON knowledge TYPE string",
+            "DEFINE FIELD IF NOT EXISTS source ON knowledge TYPE string",
+            "DEFINE FIELD IF NOT EXISTS tags ON knowledge TYPE array",
+            "DEFINE FIELD IF NOT EXISTS created_at ON knowledge TYPE datetime",
+        ];
+
+        for stmt in &stmts {
+            db.query(*stmt)
+                .await
+                .with_context(|| format!("Schema init failed: {stmt}"))?;
+        }
+        Ok(())
+    }
+
+    // ── Events ────────────────────────────────────────────────────────────────
+
+    /// Store a pipeline event.
+    pub async fn store_event(&self, event: &PipelineEvent) -> Result<()> {
+        self.db
+            .query(
+                "CREATE events SET
+                    agent_id = $agent_id,
+                    task_id = $task_id,
+                    stage = $stage,
+                    status = $status,
+                    error = $error,
+                    timestamp = time::now()",
+            )
+            .bind(("agent_id", event.agent_id.clone()))
+            .bind(("task_id", event.task_id.clone()))
+            .bind(("stage", event.stage.clone()))
+            .bind(("status", event.status.to_string()))
+            .bind(("error", event.error.clone()))
+            .await
+            .context("Failed to store event")?;
+        Ok(())
+    }
+
+    /// Get all events for an agent, ordered by timestamp descending.
+    pub async fn get_agent_events(
+        &self,
+        agent_id: &str,
+        limit: usize,
+    ) -> Result<Vec<PipelineEvent>> {
+        let mut result = self
+            .db
+            .query("SELECT * FROM events WHERE agent_id = $agent_id ORDER BY timestamp DESC LIMIT $limit")
+            .bind(("agent_id", agent_id.to_string()))
+            .bind(("limit", limit))
+            .await
+            .context("Failed to query agent events")?;
+
+        let events: Vec<PipelineEvent> = result.take(0).context("Failed to deserialize events")?;
+        Ok(events)
+    }
+
+    /// Get all failed events from the last N hours.
+    pub async fn get_recent_failures(&self, hours: u64) -> Result<Vec<PipelineEvent>> {
+        let query = format!(
+            "SELECT * FROM events WHERE status = 'failed' AND timestamp > time::now() - {}h ORDER BY timestamp DESC",
+            hours
+        );
+        let mut result = self
+            .db
+            .query(query)
+            .await
+            .context("Failed to query failures")?;
+
+        let events: Vec<PipelineEvent> = result.take(0).context("Failed to deserialize events")?;
+        Ok(events)
+    }
+
+    /// Get all events, ordered by timestamp descending.
+    pub async fn get_all_events(&self, limit: usize) -> Result<Vec<PipelineEvent>> {
+        let mut result = self
+            .db
+            .query("SELECT * FROM events ORDER BY timestamp DESC LIMIT $limit")
+            .bind(("limit", limit))
+            .await
+            .context("Failed to query all events")?;
+
+        let events: Vec<PipelineEvent> = result.take(0).context("Failed to deserialize events")?;
+        Ok(events)
+    }
+
+    // ── Tasks ─────────────────────────────────────────────────────────────────
+
+    /// Create a new task in the queue.
+    pub async fn create_task(&self, task: &Task) -> Result<String> {
+        let mut result = self
+            .db
+            .query(
+                "CREATE tasks SET
+                    description = $description,
+                    status = $status,
+                    claimed_by = NONE,
+                    result = NONE,
+                    branch_name = NONE,
+                    pr_url = NONE,
+                    created_at = time::now(),
+                    updated_at = time::now()
+                RETURN meta::id(id) AS id",
+            )
+            .bind(("description", task.description.clone()))
+            .bind(("status", task.status.to_string()))
+            .await
+            .context("Failed to create task")?;
+
+        // Extract the string id from the RETURN clause
+        #[derive(serde::Deserialize)]
+        struct IdRow {
+            id: String,
+        }
+        let rows: Vec<IdRow> = result.take(0).context("Failed to get task id")?;
+        let id = rows
+            .into_iter()
+            .next()
+            .map(|r| r.id)
+            .unwrap_or_else(|| "unknown".to_string());
+        Ok(id)
+    }
+
+    /// List tasks filtered by optional status.
+    pub async fn list_tasks(&self, status: Option<&TaskStatus>) -> Result<Vec<Task>> {
+        // Select explicit fields; use meta::id() to get the string id, avoiding
+        // SurrealDB Thing deserialization issues with Option<String>.
+        let mut result = if let Some(s) = status {
+            self.db
+                .query(
+                    "SELECT meta::id(id) AS id, description, status, claimed_by, result,
+                            branch_name, pr_url, created_at, updated_at
+                     FROM tasks WHERE status = $status ORDER BY created_at ASC",
+                )
+                .bind(("status", s.to_string()))
+                .await
+                .context("Failed to list tasks")?
+        } else {
+            self.db
+                .query(
+                    "SELECT meta::id(id) AS id, description, status, claimed_by, result,
+                            branch_name, pr_url, created_at, updated_at
+                     FROM tasks ORDER BY created_at ASC",
+                )
+                .await
+                .context("Failed to list tasks")?
+        };
+
+        let tasks: Vec<Task> = result.take(0).context("Failed to deserialize tasks")?;
+        Ok(tasks)
+    }
+
+    /// Atomically claim the oldest open task for an agent.
+    /// Returns the claimed task, or None if no open tasks exist.
+    pub async fn claim_task(&self, agent_id: &str) -> Result<Option<Task>> {
+        // SELECT the oldest open task then UPDATE atomically.
+        // SurrealDB executes BEGIN/COMMIT as a transaction.
+        let now = chrono::Utc::now();
+        let mut result = self
+            .db
+            .query(
+                "
+                BEGIN TRANSACTION;
+                LET $t = (SELECT * FROM tasks WHERE status = 'open' ORDER BY created_at ASC LIMIT 1)[0];
+                UPDATE $t.id SET
+                    status = 'claimed',
+                    claimed_by = $agent_id,
+                    updated_at = $now
+                WHERE status = 'open';
+                SELECT * FROM $t.id;
+                COMMIT TRANSACTION;
+                ",
+            )
+            .bind(("agent_id", agent_id.to_string()))
+            .bind(("now", now))
+            .await
+            .context("Failed to claim task")?;
+
+        // The SELECT after UPDATE is result index 2 (LET=0, UPDATE=1, SELECT=2)
+        let tasks: Vec<Task> = result.take(2).unwrap_or_default();
+        Ok(tasks.into_iter().next())
+    }
+
+    /// Mark a task as in_progress.
+    pub async fn start_task(&self, task_id: &str, agent_id: &str) -> Result<()> {
+        let now = chrono::Utc::now();
+        self.db
+            .query(
+                "UPDATE type::thing('tasks', $id) SET
+                    status = 'in_progress',
+                    claimed_by = $agent_id,
+                    updated_at = $now
+                WHERE claimed_by = $agent_id",
+            )
+            .bind(("id", task_id.to_string()))
+            .bind(("agent_id", agent_id.to_string()))
+            .bind(("now", now))
+            .await
+            .context("Failed to start task")?;
+        Ok(())
+    }
+
+    /// Mark a task as done with optional result, branch, and PR URL.
+    pub async fn complete_task(
+        &self,
+        task_id: &str,
+        result: Option<&str>,
+        branch_name: Option<&str>,
+        pr_url: Option<&str>,
+    ) -> Result<()> {
+        let now = chrono::Utc::now();
+        self.db
+            .query(
+                "UPDATE type::thing('tasks', $id) SET
+                    status = 'done',
+                    result = $result,
+                    branch_name = $branch_name,
+                    pr_url = $pr_url,
+                    updated_at = $now",
+            )
+            .bind(("id", task_id.to_string()))
+            .bind(("result", result.map(|s| s.to_string())))
+            .bind(("branch_name", branch_name.map(|s| s.to_string())))
+            .bind(("pr_url", pr_url.map(|s| s.to_string())))
+            .bind(("now", now))
+            .await
+            .context("Failed to complete task")?;
+        Ok(())
+    }
+
+    /// Mark a task as failed with a reason.
+    pub async fn fail_task(&self, task_id: &str, reason: &str) -> Result<()> {
+        let now = chrono::Utc::now();
+        self.db
+            .query(
+                "UPDATE type::thing('tasks', $id) SET
+                    status = 'failed',
+                    result = $result,
+                    updated_at = $now",
+            )
+            .bind(("id", task_id.to_string()))
+            .bind(("result", reason.to_string()))
+            .bind(("now", now))
+            .await
+            .context("Failed to fail task")?;
+        Ok(())
+    }
+
+    // ── Knowledge layer ───────────────────────────────────────────────────────
+
+    /// Store a knowledge chunk (plain text, no embedding for now).
+    pub async fn store_knowledge(
+        &self,
+        content: &str,
+        source: &str,
+        tags: &[&str],
+    ) -> Result<()> {
+        let tags_vec: Vec<String> = tags.iter().map(|s| s.to_string()).collect();
+        self.db
+            .query(
+                "CREATE knowledge SET
+                    content = $content,
+                    source = $source,
+                    tags = $tags,
+                    created_at = time::now()",
+            )
+            .bind(("content", content.to_string()))
+            .bind(("source", source.to_string()))
+            .bind(("tags", tags_vec))
+            .await
+            .context("Failed to store knowledge")?;
+        Ok(())
+    }
+
+    /// Search knowledge by keyword (simple CONTAINS search for Phase 3).
+    pub async fn search_knowledge(&self, query: &str, limit: usize) -> Result<Vec<KnowledgeChunk>> {
+        let mut result = self
+            .db
+            .query(
+                "SELECT * FROM knowledge WHERE content CONTAINS $query
+                 OR source CONTAINS $query
+                 ORDER BY created_at DESC LIMIT $limit",
+            )
+            .bind(("query", query.to_string()))
+            .bind(("limit", limit))
+            .await
+            .context("Failed to search knowledge")?;
+
+        let chunks: Vec<KnowledgeChunk> = result.take(0).context("Failed to deserialize knowledge")?;
+        Ok(chunks)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnowledgeChunk {
+    pub content: String,
+    pub source: String,
+    pub tags: Vec<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::EventStatus;
+    use chrono::Utc;
+
+    async fn test_store() -> EventStore {
+        EventStore::connect_memory().await.unwrap()
+    }
+
+    fn make_event(agent: &str, stage: &str, status: EventStatus) -> PipelineEvent {
+        PipelineEvent {
+            agent_id: agent.into(),
+            task_id: "task-test".into(),
+            stage: stage.into(),
+            status,
+            error: None,
+            timestamp: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_store_and_retrieve_event() {
+        let store = test_store().await;
+        let event = make_event("agent-1", "backend.build", EventStatus::Success);
+
+        store.store_event(&event).await.unwrap();
+
+        let events = store.get_agent_events("agent-1", 10).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].stage, "backend.build");
+        assert_eq!(events[0].status, EventStatus::Success);
+    }
+
+    #[tokio::test]
+    async fn test_multiple_events_ordering() {
+        let store = test_store().await;
+
+        store
+            .store_event(&make_event("agent-1", "clone", EventStatus::Success))
+            .await
+            .unwrap();
+        store
+            .store_event(&make_event("agent-1", "backend.build", EventStatus::Success))
+            .await
+            .unwrap();
+        store
+            .store_event(&make_event("agent-1", "test.e2e", EventStatus::Failed))
+            .await
+            .unwrap();
+
+        let events = store.get_agent_events("agent-1", 10).await.unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].stage, "test.e2e");
+    }
+
+    #[tokio::test]
+    async fn test_get_recent_failures() {
+        let store = test_store().await;
+
+        store
+            .store_event(&make_event("agent-1", "clone", EventStatus::Success))
+            .await
+            .unwrap();
+
+        let mut fail_event = make_event("agent-1", "backend.build", EventStatus::Failed);
+        fail_event.error = Some("compile error".into());
+        store.store_event(&fail_event).await.unwrap();
+
+        let failures = store.get_recent_failures(24).await.unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].stage, "backend.build");
+        assert_eq!(failures[0].error.as_deref(), Some("compile error"));
+    }
+
+    #[tokio::test]
+    async fn test_filter_by_agent_id() {
+        let store = test_store().await;
+
+        store
+            .store_event(&make_event("agent-1", "clone", EventStatus::Success))
+            .await
+            .unwrap();
+        store
+            .store_event(&make_event("agent-2", "clone", EventStatus::Failed))
+            .await
+            .unwrap();
+
+        let agent1_events = store.get_agent_events("agent-1", 10).await.unwrap();
+        assert_eq!(agent1_events.len(), 1);
+        assert_eq!(agent1_events[0].agent_id, "agent-1");
+
+        let agent2_events = store.get_agent_events("agent-2", 10).await.unwrap();
+        assert_eq!(agent2_events.len(), 1);
+        assert_eq!(agent2_events[0].status, EventStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn test_get_all_events_with_limit() {
+        let store = test_store().await;
+
+        for i in 0..5 {
+            store
+                .store_event(&make_event("agent-1", &format!("step-{i}"), EventStatus::Success))
+                .await
+                .unwrap();
+        }
+
+        let events = store.get_all_events(3).await.unwrap();
+        assert_eq!(events.len(), 3);
+    }
+
+    // ── Task queue tests ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_create_and_list_tasks() {
+        let store = test_store().await;
+
+        let t1 = Task::new("implement login");
+        let t2 = Task::new("fix build error");
+        store.create_task(&t1).await.unwrap();
+        store.create_task(&t2).await.unwrap();
+
+        let tasks = store.list_tasks(None).await.unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].description, "implement login");
+        assert_eq!(tasks[1].description, "fix build error");
+    }
+
+    #[tokio::test]
+    async fn test_list_tasks_by_status() {
+        let store = test_store().await;
+
+        store.create_task(&Task::new("open task")).await.unwrap();
+
+        let open = store.list_tasks(Some(&TaskStatus::Open)).await.unwrap();
+        assert_eq!(open.len(), 1);
+
+        let done = store.list_tasks(Some(&TaskStatus::Done)).await.unwrap();
+        assert_eq!(done.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_knowledge_store_and_search() {
+        let store = test_store().await;
+
+        store
+            .store_knowledge("NgRx reducers handle state transitions", "task-1", &["ngrx", "angular"])
+            .await
+            .unwrap();
+        store
+            .store_knowledge("Angular components use dependency injection", "task-2", &["angular"])
+            .await
+            .unwrap();
+
+        let results = store.search_knowledge("NgRx", 10).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].content.contains("NgRx"));
+    }
+}
