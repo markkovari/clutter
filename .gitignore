@@ -1,3 +1,9 @@
 ruvector.db
-
 .ruvector
+
+# Rust
+target/
+Cargo.lock
+
+# Test fixtures
+test-repo/
