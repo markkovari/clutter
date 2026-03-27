@@ -47,6 +47,7 @@ impl ConflictTracker {
         result
     }
 
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.agent_files.is_empty()
     }

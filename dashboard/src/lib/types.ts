@@ -1,0 +1,56 @@
+export interface Task {
+  id: string | null;
+  description: string;
+  repo_url: string | null;
+  status: "open" | "claimed" | "in_progress" | "done" | "failed";
+  claimed_by: string | null;
+  result: string | null;
+  branch_name: string | null;
+  pr_url: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PipelineEvent {
+  agent_id: string;
+  task_id: string;
+  stage: string;
+  status: "started" | "success" | "failed" | "waiting";
+  error: string | null;
+  timestamp: string;
+}
+
+export interface ConversationTurn {
+  agent_id: string;
+  task_id: string;
+  role: string;
+  content: string;
+  timestamp: string;
+}
+
+export interface AgentStatusEvent {
+  agent_id: string;
+  status: string;
+  iteration: number;
+  current_step: string | null;
+}
+
+export interface SystemLogEvent {
+  agent_id: string;
+  task_id: string;
+  lines: string[];
+}
+
+export interface KnowledgeChunk {
+  content: string;
+  source: string;
+  tags: string[];
+  created_at: string;
+}
+
+export type WsEvent =
+  | ({ type: "conversation_turn" } & ConversationTurn)
+  | ({ type: "pipeline_event" } & PipelineEvent)
+  | ({ type: "task_update" } & { task_id: string; status: string; pr_url: string | null; branch_name: string | null })
+  | ({ type: "agent_status" } & AgentStatusEvent)
+  | ({ type: "system_log" } & SystemLogEvent);

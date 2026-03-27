@@ -28,6 +28,7 @@ pub struct AppState {
     pub nats_url: Option<String>,
 }
 
+#[allow(dead_code)]
 /// Build the Axum router — exposed for integration tests.
 pub fn build_router(store: Arc<EventStore>, broadcaster: Broadcaster) -> Router {
     build_router_with_nats(store, broadcaster, None)
@@ -75,6 +76,7 @@ pub fn build_router_with_nats(
         .route("/api/knowledge", get(list_knowledge).post(create_knowledge))
         .route("/api/knowledge/search", get(search_knowledge))
         .route("/api/conversation", post(ingest_conversation))
+        .route("/api/agents/:id/kill", post(kill_agent))
         .route("/api/stats", get(stats))
         .route("/api/health", get(health))
         .nest_service("/", ServeDir::new(serve_dir))
@@ -452,4 +454,56 @@ async fn stats(
 
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status": "ok"}))
+}
+
+// ── Agent kill ───────────────────────────────────────────────────────────────
+
+async fn kill_agent(
+    State(state): State<AppState>,
+    Path(agent_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Find tasks claimed by or in-progress for this agent and fail them.
+    let tasks = state
+        .store
+        .list_tasks(None)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut killed = 0u32;
+    for task in tasks {
+        if task.claimed_by.as_deref() == Some(&agent_id)
+            && matches!(
+                task.status,
+                crate::tasks::TaskStatus::Claimed | crate::tasks::TaskStatus::InProgress
+            )
+        {
+            if let Some(ref id) = task.id {
+                let _ = state
+                    .store
+                    .fail_task(id, &format!("Killed via dashboard (agent {agent_id})"))
+                    .await;
+
+                let _ = state.broadcaster.send(WsEvent::TaskUpdate {
+                    task_id: id.clone(),
+                    status: "failed".into(),
+                    pr_url: None,
+                    branch_name: None,
+                });
+
+                killed += 1;
+            }
+        }
+    }
+
+    let _ = state.broadcaster.send(WsEvent::AgentStatus {
+        agent_id: agent_id.clone(),
+        status: "killed".into(),
+        iteration: 0,
+        current_step: None,
+    });
+
+    info!(agent = %agent_id, tasks_killed = killed, "Agent killed via dashboard");
+    Ok(Json(
+        serde_json::json!({"agent_id": agent_id, "tasks_failed": killed}),
+    ))
 }
