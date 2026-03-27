@@ -1,8 +1,8 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tokio::process::Command;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::nats_client::NatsPublisher;
 use crate::state::AgentState;
@@ -17,19 +17,18 @@ pub struct Config {
     pub git_branch: String,
     pub nats_url: String,
     pub control_plane_url: String,
+    #[expect(dead_code)]
     pub max_retries: u32,
 }
 
 impl Config {
     pub fn from_env() -> Result<Self> {
         let agent_id = std::env::var("AGENT_ID").unwrap_or_else(|_| "agent-1".into());
-        let task_id = std::env::var("TASK_ID").unwrap_or_else(|_| {
-            format!("task-{}", chrono::Utc::now().timestamp())
-        });
-        let task_description = std::env::var("TASK_DESCRIPTION")
-            .context("TASK_DESCRIPTION is required")?;
-        let repo_url = std::env::var("REPO_URL")
-            .context("REPO_URL is required")?;
+        let task_id = std::env::var("TASK_ID")
+            .unwrap_or_else(|_| format!("task-{}", chrono::Utc::now().timestamp()));
+        let task_description =
+            std::env::var("TASK_DESCRIPTION").context("TASK_DESCRIPTION is required")?;
+        let repo_url = std::env::var("REPO_URL").context("REPO_URL is required")?;
 
         let slug: String = task_description
             .to_lowercase()
@@ -39,8 +38,8 @@ impl Config {
             .collect::<String>()
             .trim_matches('-')
             .to_string();
-        let git_branch = std::env::var("GIT_BRANCH")
-            .unwrap_or_else(|_| format!("{agent_id}/{slug}"));
+        let git_branch =
+            std::env::var("GIT_BRANCH").unwrap_or_else(|_| format!("{agent_id}/{slug}"));
 
         Ok(Self {
             agent_id,
@@ -74,7 +73,10 @@ pub async fn run(config: Config) -> Result<()> {
 
     // Heartbeat task
     let heartbeat_handle = if !config.control_plane_url.is_empty() {
-        let url = format!("{}/api/tasks/{}/heartbeat", config.control_plane_url, config.task_id);
+        let url = format!(
+            "{}/api/tasks/{}/heartbeat",
+            config.control_plane_url, config.task_id
+        );
         Some(tokio::spawn(async move {
             let client = reqwest::Client::new();
             loop {
@@ -89,7 +91,9 @@ pub async fn run(config: Config) -> Result<()> {
     let result = run_pipeline(&config, &mut state, &state_file, &repo_dir, &mut nats).await;
 
     // Cleanup heartbeat
-    if let Some(h) = heartbeat_handle { h.abort(); }
+    if let Some(h) = heartbeat_handle {
+        h.abort();
+    }
 
     // Final state
     nats.flush_logs().await;
@@ -100,7 +104,8 @@ pub async fn run(config: Config) -> Result<()> {
         }
         Err(e) => {
             state.finish("failed");
-            nats.publish_event("pipeline", "failed", Some(&e.to_string())).await;
+            nats.publish_event("pipeline", "failed", Some(&e.to_string()))
+                .await;
         }
     }
     state.write(&state_file)?;
@@ -121,7 +126,13 @@ async fn run_pipeline(
     let t0 = Instant::now();
 
     let clone_output = Command::new("git")
-        .args(["clone", "--depth", "50", &config.repo_url, &repo_dir.to_string_lossy()])
+        .args([
+            "clone",
+            "--depth",
+            "50",
+            &config.repo_url,
+            &repo_dir.to_string_lossy(),
+        ])
         .output()
         .await
         .context("Failed to run git clone")?;
@@ -151,7 +162,9 @@ async fn run_pipeline(
             config.control_plane_url,
             urlencoded(&config.task_description)
         );
-        reqwest::get(&url).await.ok()
+        reqwest::get(&url)
+            .await
+            .ok()
             .and_then(|r| {
                 if r.status().is_success() {
                     Some(r)
@@ -170,7 +183,8 @@ async fn run_pipeline(
 
     // ── 3. Claude implements the task ────────────────────────────────────
     log_step(state, nats, "claude.implement", "running", state_file).await;
-    nats.publish_event("claude.implement", "started", None).await;
+    nats.publish_event("claude.implement", "started", None)
+        .await;
     let t0 = Instant::now();
 
     let prompt = format!(
@@ -198,8 +212,10 @@ async fn run_pipeline(
         "--print".to_string(),
         "--bare".to_string(),
         "--dangerously-skip-permissions".to_string(),
-        "--allowedTools".to_string(), "Bash,Read,Write,Edit,Glob,Grep".to_string(),
-        "--max-turns".to_string(), "30".to_string(),
+        "--allowedTools".to_string(),
+        "Bash,Read,Write,Edit,Glob,Grep".to_string(),
+        "--max-turns".to_string(),
+        "30".to_string(),
         prompt,
     ];
 
@@ -215,13 +231,20 @@ async fn run_pipeline(
 
     if !claude_output.status.success() && response.is_empty() {
         state.add_step("claude.implement", "failed", Some(stderr.to_string()), None);
-        nats.publish_event("claude.implement", "failed", Some(&stderr)).await;
+        nats.publish_event("claude.implement", "failed", Some(&stderr))
+            .await;
         bail!("Claude failed: {stderr}");
     }
 
     nats.publish_conversation("assistant", &response).await;
-    state.add_step("claude.implement", "success", None, Some(t0.elapsed().as_secs()));
-    nats.publish_event("claude.implement", "success", None).await;
+    state.add_step(
+        "claude.implement",
+        "success",
+        None,
+        Some(t0.elapsed().as_secs()),
+    );
+    nats.publish_event("claude.implement", "success", None)
+        .await;
     let summary: String = response.lines().take(3).collect::<Vec<_>>().join(" ");
     state.log(&format!("Implementation: {summary}"));
 
@@ -301,11 +324,16 @@ async fn run_pipeline(
         );
         let pr_output = Command::new("gh")
             .args([
-                "pr", "create",
-                "--head", &config.git_branch,
-                "--base", "main",
-                "--title", &pr_title,
-                "--body", &pr_body,
+                "pr",
+                "create",
+                "--head",
+                &config.git_branch,
+                "--base",
+                "main",
+                "--title",
+                &pr_title,
+                "--body",
+                &pr_body,
             ])
             .current_dir(repo_dir)
             .output()
@@ -329,7 +357,11 @@ async fn run_pipeline(
         }
     }
 
-    let pr_status = if pr_url.is_empty() { "skipped" } else { "success" };
+    let pr_status = if pr_url.is_empty() {
+        "skipped"
+    } else {
+        "success"
+    };
     state.add_step("gh.pr", pr_status, None, None);
     nats.publish_event("gh.pr", pr_status, None).await;
 
@@ -343,7 +375,10 @@ async fn run_pipeline(
             "branch_name": config.git_branch,
         });
         let _ = client
-            .patch(format!("{}/api/tasks/{}", config.control_plane_url, config.task_id))
+            .patch(format!(
+                "{}/api/tasks/{}",
+                config.control_plane_url, config.task_id
+            ))
             .json(&patch_body)
             .send()
             .await;
@@ -369,14 +404,24 @@ async fn run_pipeline(
     // ── 6. Done ──────────────────────────────────────────────────────────
     state.log(&format!(
         "Done. PR: {}",
-        if pr_url.is_empty() { "none".to_string() } else { pr_url },
+        if pr_url.is_empty() {
+            "none".to_string()
+        } else {
+            pr_url
+        },
     ));
     nats.publish_conversation("system", "Task complete.").await;
 
     Ok(())
 }
 
-async fn log_step(state: &mut AgentState, nats: &mut NatsPublisher, step: &str, status: &str, state_file: &Path) {
+async fn log_step(
+    state: &mut AgentState,
+    nats: &mut NatsPublisher,
+    step: &str,
+    status: &str,
+    state_file: &Path,
+) {
     state.status = match status {
         "cloning" => "cloning",
         _ => "running",

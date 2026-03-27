@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
+use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 use surrealdb::opt::auth::Root;
-use surrealdb::Surreal;
 
 use crate::events::PipelineEvent;
 use crate::tasks::{Task, TaskStatus};
@@ -126,9 +126,21 @@ impl EventStore {
                 TaskStatus::Failed => failed += 1,
             }
         }
-        let events_total = self.get_all_events(usize::MAX).await.map(|e| e.len() as u32).unwrap_or(0);
-        let failures_24h = self.get_recent_failures(24).await.map(|e| e.len() as u32).unwrap_or(0);
-        let knowledge_total = self.list_knowledge(None, usize::MAX).await.map(|k| k.len() as u32).unwrap_or(0);
+        let events_total = self
+            .get_all_events(usize::MAX)
+            .await
+            .map(|e| e.len() as u32)
+            .unwrap_or(0);
+        let failures_24h = self
+            .get_recent_failures(24)
+            .await
+            .map(|e| e.len() as u32)
+            .unwrap_or(0);
+        let knowledge_total = self
+            .list_knowledge(None, usize::MAX)
+            .await
+            .map(|k| k.len() as u32)
+            .unwrap_or(0);
 
         Ok(Stats {
             tasks_total: tasks.len() as u32,
@@ -189,7 +201,9 @@ impl EventStore {
     pub async fn get_task_events(&self, task_id: &str, limit: usize) -> Result<Vec<PipelineEvent>> {
         let mut result = self
             .db
-            .query("SELECT * FROM events WHERE task_id = $task_id ORDER BY timestamp ASC LIMIT $limit")
+            .query(
+                "SELECT * FROM events WHERE task_id = $task_id ORDER BY timestamp ASC LIMIT $limit",
+            )
             .bind(("task_id", task_id.to_string()))
             .bind(("limit", limit))
             .await
@@ -292,7 +306,9 @@ impl EventStore {
     pub async fn claim_task(&self, agent_id: &str) -> Result<Option<Task>> {
         // Step 1: find the oldest open task ID.
         // Reuse list_tasks which is already proven to work, then filter in Rust.
-        let open_tasks = self.list_tasks(Some(&TaskStatus::Open)).await
+        let open_tasks = self
+            .list_tasks(Some(&TaskStatus::Open))
+            .await
             .context("Failed to find open task")?;
         let task_id = match open_tasks.into_iter().next().and_then(|t| t.id) {
             Some(id) => id,
@@ -308,14 +324,16 @@ impl EventStore {
                  attempts = attempts + 1, updated_at = time::now() \
              WHERE status = 'open'"
         );
-        self.db.query(q).await.context("Failed to update task claim")?;
+        self.db
+            .query(q)
+            .await
+            .context("Failed to update task claim")?;
 
         // Re-read to confirm we won the race (claimed_by = us).
         let all = self.list_tasks(None).await?;
-        Ok(all
-            .into_iter()
-            .find(|t| t.id.as_deref() == Some(task_id.as_str())
-                && t.claimed_by.as_deref() == Some(agent_id)))
+        Ok(all.into_iter().find(|t| {
+            t.id.as_deref() == Some(task_id.as_str()) && t.claimed_by.as_deref() == Some(agent_id)
+        }))
     }
 
     /// Mark a task as in_progress.
@@ -325,10 +343,7 @@ impl EventStore {
         let q = format!(
             "UPDATE tasks SET status = 'in_progress', claimed_by = '{agent_escaped}', updated_at = time::now() WHERE meta::id(id) = '{task_id}'"
         );
-        self.db
-            .query(q)
-            .await
-            .context("Failed to start task")?;
+        self.db.query(q).await.context("Failed to start task")?;
         Ok(())
     }
 
@@ -348,10 +363,7 @@ impl EventStore {
         let q = format!(
             "UPDATE tasks SET status = 'done', result = {result_lit}, branch_name = {branch_lit}, pr_url = {pr_lit}, updated_at = time::now() WHERE meta::id(id) = '{task_id}'"
         );
-        self.db
-            .query(&q)
-            .await
-            .context("Failed to complete task")?;
+        self.db.query(&q).await.context("Failed to complete task")?;
         Ok(())
     }
 
@@ -422,8 +434,7 @@ impl EventStore {
         // Fetch all tasks; filter by status + age in Rust
         // (surrealkv does not reliably support datetime arithmetic in WHERE clauses).
         let all = self.list_tasks(None).await?;
-        let cutoff = chrono::Utc::now()
-            - chrono::Duration::minutes(timeout_mins as i64);
+        let cutoff = chrono::Utc::now() - chrono::Duration::minutes(timeout_mins as i64);
 
         let mut requeued = Vec::new();
         for task in all {
@@ -431,11 +442,11 @@ impl EventStore {
             if !stale {
                 continue;
             }
-            if task.updated_at < cutoff {
-                if let Some(ref id) = task.id {
-                    self.requeue_task(id).await?;
-                    requeued.push(id.clone());
-                }
+            if task.updated_at < cutoff
+                && let Some(ref id) = task.id
+            {
+                self.requeue_task(id).await?;
+                requeued.push(id.clone());
             }
         }
         Ok(requeued)
@@ -447,22 +458,14 @@ impl EventStore {
         let q = format!(
             "UPDATE tasks SET status = 'failed', result = '{reason_escaped}', updated_at = time::now() WHERE meta::id(id) = '{task_id}'"
         );
-        self.db
-            .query(q)
-            .await
-            .context("Failed to fail task")?;
+        self.db.query(q).await.context("Failed to fail task")?;
         Ok(())
     }
 
     // ── Knowledge layer ───────────────────────────────────────────────────────
 
     /// Store a knowledge chunk (plain text, no embedding for now).
-    pub async fn store_knowledge(
-        &self,
-        content: &str,
-        source: &str,
-        tags: &[&str],
-    ) -> Result<()> {
+    pub async fn store_knowledge(&self, content: &str, source: &str, tags: &[&str]) -> Result<()> {
         let tags_vec: Vec<String> = tags.iter().map(|s| s.to_string()).collect();
         self.db
             .query(
@@ -484,17 +487,31 @@ impl EventStore {
     ///
     /// Tag filtering is done in Rust after fetching — kv-mem (used in tests)
     /// does not reliably support `CONTAINS` on array fields.
-    pub async fn list_knowledge(&self, tag: Option<&str>, limit: usize) -> Result<Vec<KnowledgeChunk>> {
+    pub async fn list_knowledge(
+        &self,
+        tag: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<KnowledgeChunk>> {
         // Fetch more than `limit` so that post-filter still honours the limit.
-        let fetch_limit = if tag.is_some() { limit * 20 + 100 } else { limit };
-        let mut result = self.db
+        let fetch_limit = if tag.is_some() {
+            limit * 20 + 100
+        } else {
+            limit
+        };
+        let mut result = self
+            .db
             .query("SELECT * FROM knowledge ORDER BY created_at DESC LIMIT $limit")
             .bind(("limit", fetch_limit))
             .await
             .context("Failed to list knowledge")?;
-        let chunks: Vec<KnowledgeChunk> = result.take(0).context("Failed to deserialize knowledge")?;
+        let chunks: Vec<KnowledgeChunk> =
+            result.take(0).context("Failed to deserialize knowledge")?;
         let filtered = if let Some(t) = tag {
-            chunks.into_iter().filter(|c| c.tags.iter().any(|s| s == t)).take(limit).collect()
+            chunks
+                .into_iter()
+                .filter(|c| c.tags.iter().any(|s| s == t))
+                .take(limit)
+                .collect()
         } else {
             chunks.into_iter().take(limit).collect()
         };
@@ -515,7 +532,8 @@ impl EventStore {
             .await
             .context("Failed to search knowledge")?;
 
-        let chunks: Vec<KnowledgeChunk> = result.take(0).context("Failed to deserialize knowledge")?;
+        let chunks: Vec<KnowledgeChunk> =
+            result.take(0).context("Failed to deserialize knowledge")?;
         Ok(chunks)
     }
 }
@@ -595,7 +613,11 @@ mod tests {
             .await
             .unwrap();
         store
-            .store_event(&make_event("agent-1", "backend.build", EventStatus::Success))
+            .store_event(&make_event(
+                "agent-1",
+                "backend.build",
+                EventStatus::Success,
+            ))
             .await
             .unwrap();
         store
@@ -655,7 +677,11 @@ mod tests {
 
         for i in 0..5 {
             store
-                .store_event(&make_event("agent-1", &format!("step-{i}"), EventStatus::Success))
+                .store_event(&make_event(
+                    "agent-1",
+                    &format!("step-{i}"),
+                    EventStatus::Success,
+                ))
                 .await
                 .unwrap();
         }
@@ -699,11 +725,19 @@ mod tests {
         let (store, _dir) = test_store().await;
 
         store
-            .store_knowledge("NgRx reducers handle state transitions", "task-1", &["ngrx", "angular"])
+            .store_knowledge(
+                "NgRx reducers handle state transitions",
+                "task-1",
+                &["ngrx", "angular"],
+            )
             .await
             .unwrap();
         store
-            .store_knowledge("Angular components use dependency injection", "task-2", &["angular"])
+            .store_knowledge(
+                "Angular components use dependency injection",
+                "task-2",
+                &["angular"],
+            )
             .await
             .unwrap();
 
@@ -716,11 +750,30 @@ mod tests {
     async fn test_knowledge_list_tag_filter() {
         let (store, _dir) = test_store().await;
 
-        store.store_knowledge("JWT tokens expire after 1h", "task-auth", &["auth", "security"]).await.unwrap();
-        store.store_knowledge("Helm deploy requires --wait", "task-deploy", &["deployment"]).await.unwrap();
+        store
+            .store_knowledge(
+                "JWT tokens expire after 1h",
+                "task-auth",
+                &["auth", "security"],
+            )
+            .await
+            .unwrap();
+        store
+            .store_knowledge(
+                "Helm deploy requires --wait",
+                "task-deploy",
+                &["deployment"],
+            )
+            .await
+            .unwrap();
 
         let auth = store.list_knowledge(Some("auth"), 10).await.unwrap();
-        assert_eq!(auth.len(), 1, "auth filter should return 1 chunk (got {:?})", auth.iter().map(|c| &c.tags).collect::<Vec<_>>());
+        assert_eq!(
+            auth.len(),
+            1,
+            "auth filter should return 1 chunk (got {:?})",
+            auth.iter().map(|c| &c.tags).collect::<Vec<_>>()
+        );
         assert_eq!(auth[0].source, "task-auth");
 
         let all = store.list_knowledge(None, 10).await.unwrap();
@@ -733,14 +786,22 @@ mod tests {
         let id = store.create_task(&Task::new("test patch")).await.unwrap();
 
         store
-            .complete_task(&id, Some("ok"), Some("agent-1/branch"), Some("https://github.com/org/repo/pull/1"))
+            .complete_task(
+                &id,
+                Some("ok"),
+                Some("agent-1/branch"),
+                Some("https://github.com/org/repo/pull/1"),
+            )
             .await
             .unwrap();
 
         let tasks = store.list_tasks(None).await.unwrap();
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].status, TaskStatus::Done);
-        assert_eq!(tasks[0].pr_url.as_deref(), Some("https://github.com/org/repo/pull/1"));
+        assert_eq!(
+            tasks[0].pr_url.as_deref(),
+            Some("https://github.com/org/repo/pull/1")
+        );
         assert_eq!(tasks[0].branch_name.as_deref(), Some("agent-1/branch"));
     }
 

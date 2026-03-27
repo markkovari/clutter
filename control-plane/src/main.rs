@@ -19,7 +19,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
-use crate::broadcast::{new_broadcaster, Broadcaster};
+use crate::broadcast::{Broadcaster, new_broadcaster};
 use crate::conflicts::ConflictTracker;
 use crate::docker::AgentContainer;
 use crate::state::{AgentStatus, StepStatus};
@@ -281,8 +281,7 @@ enum KnowledgeCommands {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -302,8 +301,7 @@ async fn main() -> Result<()> {
             surreal_pass,
         } => {
             if let Some(ref nats_url) = nats_url {
-                let store =
-                    EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?;
+                let store = EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?;
                 let nats_url = nats_url.clone();
                 tokio::spawn(async move {
                     if let Err(e) = crate::nats::subscribe_and_store(&nats_url, store).await {
@@ -343,9 +341,8 @@ async fn main() -> Result<()> {
             backend,
             task_timeout_mins,
         } => {
-            let store = Arc::new(
-                EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?,
-            );
+            let store =
+                Arc::new(EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?);
 
             // Start NATS subscriber
             {
@@ -390,7 +387,11 @@ async fn main() -> Result<()> {
                         interval.tick().await;
                         match watchdog_store.requeue_stale_tasks(task_timeout_mins).await {
                             Ok(ids) if !ids.is_empty() => {
-                                warn!(count = ids.len(), ?ids, "Requeued stale tasks (timeout={task_timeout_mins}m)");
+                                warn!(
+                                    count = ids.len(),
+                                    ?ids,
+                                    "Requeued stale tasks (timeout={task_timeout_mins}m)"
+                                );
                             }
                             Err(e) => error!("Watchdog requeue error: {e}"),
                             _ => {}
@@ -538,9 +539,8 @@ async fn main() -> Result<()> {
             backend,
             task_timeout_mins,
         } => {
-            let store = Arc::new(
-                EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?,
-            );
+            let store =
+                Arc::new(EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?);
             let broadcaster = new_broadcaster();
 
             // NATS subscriber — fan events out over WebSocket
@@ -570,7 +570,11 @@ async fn main() -> Result<()> {
                         interval.tick().await;
                         match watchdog_store.requeue_stale_tasks(task_timeout_mins).await {
                             Ok(ids) if !ids.is_empty() => {
-                                warn!(count = ids.len(), ?ids, "Requeued stale tasks (timeout={task_timeout_mins}m)");
+                                warn!(
+                                    count = ids.len(),
+                                    ?ids,
+                                    "Requeued stale tasks (timeout={task_timeout_mins}m)"
+                                );
                             }
                             Err(e) => error!("Watchdog requeue error: {e}"),
                             _ => {}
@@ -590,7 +594,9 @@ async fn main() -> Result<()> {
                 let volumes = Arc::new(volume);
                 let image = Arc::new(image);
                 let nats_url_pool = Arc::new(
-                    nats_url.clone().unwrap_or_else(|| "nats://localhost:4222".to_string()),
+                    nats_url
+                        .clone()
+                        .unwrap_or_else(|| "nats://localhost:4222".to_string()),
                 );
                 let base_branch = Arc::new(base_branch);
                 let default_repo = Arc::new(default_repo);
@@ -669,19 +675,13 @@ async fn main() -> Result<()> {
                         println!("{:<12} {:<15} {}", "STATUS", "CLAIMED BY", "DESCRIPTION");
                         println!("{}", "-".repeat(60));
                         for t in &tasks {
-                            let claimed = t
-                                .claimed_by
-                                .as_deref()
-                                .unwrap_or("-");
+                            let claimed = t.claimed_by.as_deref().unwrap_or("-");
                             let pr = t
                                 .pr_url
                                 .as_deref()
                                 .map(|u| format!(" [PR: {u}]"))
                                 .unwrap_or_default();
-                            println!(
-                                "{:<12} {:<15} {}{}",
-                                t.status, claimed, t.description, pr
-                            );
+                            println!("{:<12} {:<15} {}{}", t.status, claimed, t.description, pr);
                         }
                     }
                 }
@@ -924,9 +924,11 @@ async fn agent_worker(
         // (e.g. CI / headless setups without a keychain).
         // Replace localhost with host.docker.internal for URLs passed into containers.
         // On macOS/Windows, containers can't reach host services via localhost.
-        let docker_nats = nats_url.replace("localhost", "host.docker.internal")
+        let docker_nats = nats_url
+            .replace("localhost", "host.docker.internal")
             .replace("127.0.0.1", "host.docker.internal");
-        let docker_cp_url = control_plane_url.replace("localhost", "host.docker.internal")
+        let docker_cp_url = control_plane_url
+            .replace("localhost", "host.docker.internal")
             .replace("127.0.0.1", "host.docker.internal");
 
         let mut env_extra = vec![
@@ -982,7 +984,11 @@ async fn agent_worker(
                     if output.status.success() {
                         Ok(())
                     } else {
-                        Err(anyhow::anyhow!("Agent failed (exit {}): {}", output.status, stderr.chars().take(500).collect::<String>()))
+                        Err(anyhow::anyhow!(
+                            "Agent failed (exit {}): {}",
+                            output.status,
+                            stderr.chars().take(500).collect::<String>()
+                        ))
                     }
                 }
                 Err(e) => {
@@ -994,7 +1000,11 @@ async fn agent_worker(
             // ── Kubernetes Job backend ──────────────────────────────────────────
             // Job name must be RFC 1123 (lowercase, max 63 chars, no underscores)
             let job_name = container_name.replace('_', "-").to_lowercase();
-            let job_name = if job_name.len() > 63 { job_name[..63].to_string() } else { job_name };
+            let job_name = if job_name.len() > 63 {
+                job_name[..63].to_string()
+            } else {
+                job_name
+            };
 
             match k8s::AgentJob::start(image, effective_repo, &job_name, &env_extra).await {
                 Ok(job) => {
@@ -1019,7 +1029,15 @@ async fn agent_worker(
             }
         } else {
             // ── Docker backend (default) ────────────────────────────────────────
-            let container = match AgentContainer::start(image, effective_repo, &container_name, volumes, &env_extra).await {
+            let container = match AgentContainer::start(
+                image,
+                effective_repo,
+                &container_name,
+                volumes,
+                &env_extra,
+            )
+            .await
+            {
                 Ok(c) => c,
                 Err(e) => {
                     error!(agent = %agent_id, task = %task_id, "Failed to start container: {e}");
@@ -1029,7 +1047,8 @@ async fn agent_worker(
                 }
             };
 
-            let result = poll_loop_swarm(&container, poll, agent_id, &task_id, &tracker, &broadcaster).await;
+            let result =
+                poll_loop_swarm(&container, poll, agent_id, &task_id, &tracker, &broadcaster).await;
             if let Err(e) = container.cleanup().await {
                 warn!(agent = %agent_id, "Container cleanup failed: {e}");
             }
@@ -1042,10 +1061,7 @@ async fn agent_worker(
         {
             let t = tracker.lock().await;
             for (a, b, files) in t.conflicts() {
-                warn!(
-                    "File conflict between {a} and {b}: {}",
-                    files.join(", ")
-                );
+                warn!("File conflict between {a} and {b}: {}", files.join(", "));
             }
         }
 
@@ -1054,14 +1070,16 @@ async fn agent_worker(
                 info!(agent = %agent_id, task = %task_id, "Task completed successfully");
 
                 // Store success event so clicking the task in the UI shows completion
-                let _ = store.store_event(&crate::events::PipelineEvent {
-                    agent_id: agent_id.to_string(),
-                    task_id: task_id.clone(),
-                    stage: format!("attempt-{}", task.attempts),
-                    status: crate::events::EventStatus::Success,
-                    error: None,
-                    timestamp: chrono::Utc::now(),
-                }).await;
+                let _ = store
+                    .store_event(&crate::events::PipelineEvent {
+                        agent_id: agent_id.to_string(),
+                        task_id: task_id.clone(),
+                        stage: format!("attempt-{}", task.attempts),
+                        status: crate::events::EventStatus::Success,
+                        error: None,
+                        timestamp: chrono::Utc::now(),
+                    })
+                    .await;
 
                 // Attempt PR creation if base_branch is set
                 let pr_url: Option<String> = if !base_branch.is_empty() {
@@ -1113,14 +1131,16 @@ async fn agent_worker(
 
                 // Store each attempt as a pipeline event so the UI shows retry history
                 let error_summary: String = e.to_string().chars().take(500).collect();
-                let _ = store.store_event(&crate::events::PipelineEvent {
-                    agent_id: agent_id.to_string(),
-                    task_id: task_id.clone(),
-                    stage: format!("attempt-{}", task.attempts),
-                    status: crate::events::EventStatus::Failed,
-                    error: Some(error_summary.clone()),
-                    timestamp: chrono::Utc::now(),
-                }).await;
+                let _ = store
+                    .store_event(&crate::events::PipelineEvent {
+                        agent_id: agent_id.to_string(),
+                        task_id: task_id.clone(),
+                        stage: format!("attempt-{}", task.attempts),
+                        status: crate::events::EventStatus::Failed,
+                        error: Some(error_summary.clone()),
+                        timestamp: chrono::Utc::now(),
+                    })
+                    .await;
 
                 // Auto-retry: if we haven't exhausted max_attempts, requeue
                 let can_retry = task.attempts < task.max_attempts;
@@ -1199,7 +1219,9 @@ async fn poll_loop_swarm(
             let docker = bollard::Docker::connect_with_local_defaults()?;
             let mut stream = docker.wait_container(
                 &cid,
-                Some(WaitContainerOptions { condition: "not-running" }),
+                Some(WaitContainerOptions {
+                    condition: "not-running",
+                }),
             );
             let code = match stream.next().await {
                 Some(Ok(body)) => body.status_code,

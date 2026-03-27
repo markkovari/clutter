@@ -45,19 +45,14 @@ async fn start_server() -> (String, u16, tempfile::TempDir) {
     let broadcaster = new_broadcaster();
 
     // Bind to port 0 to get a random available port
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind port");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind port");
     let port = listener.local_addr().unwrap().port();
     let base = format!("http://127.0.0.1:{port}");
 
     tokio::spawn(async move {
-        axum::serve(
-            listener,
-            dashboard::build_router(store, broadcaster),
-        )
-        .await
-        .unwrap();
+        axum::serve(listener, dashboard::build_router(store, broadcaster))
+            .await
+            .unwrap();
     });
 
     // Give server a moment to accept
@@ -124,7 +119,10 @@ async fn scenario_task_lifecycle() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "task create should return 200");
-    let task_id = body["id"].as_str().expect("response should have id").to_string();
+    let task_id = body["id"]
+        .as_str()
+        .expect("response should have id")
+        .to_string();
     assert!(!task_id.is_empty());
 
     // List tasks — should contain our task
@@ -133,9 +131,9 @@ async fn scenario_task_lifecycle() {
     let arr = tasks.as_array().expect("tasks should be an array");
     assert!(!arr.is_empty(), "task list should not be empty");
 
-    let found = arr.iter().any(|t| {
-        t["description"] == "implement feature X" && t["status"] == "open"
-    });
+    let found = arr
+        .iter()
+        .any(|t| t["description"] == "implement feature X" && t["status"] == "open");
     assert!(found, "created task should appear in the list as open");
 }
 
@@ -176,7 +174,10 @@ async fn scenario_patch_task_done() {
     // List — task should now be "done" with PR url
     let (_, tasks) = get_json(&format!("{base}/api/tasks")).await;
     let arr = tasks.as_array().unwrap();
-    let t = arr.iter().find(|t| t["id"] == id).expect("task should still exist");
+    let t = arr
+        .iter()
+        .find(|t| t["id"] == id)
+        .expect("task should still exist");
     assert_eq!(t["status"], "done");
     assert_eq!(t["pr_url"], "https://github.com/org/repo/pull/42");
     assert_eq!(t["branch_name"], "agent-1/add-pagination");
@@ -237,7 +238,11 @@ async fn scenario_events_empty_on_fresh_store() {
 
     let (status, body) = get_json(&format!("{base}/api/events")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body.as_array().unwrap().len(), 0, "fresh store has no events");
+    assert_eq!(
+        body.as_array().unwrap().len(),
+        0,
+        "fresh store has no events"
+    );
 
     let (status, body) = get_json(&format!("{base}/api/events/failures")).await;
     assert_eq!(status, StatusCode::OK);
@@ -288,8 +293,7 @@ async fn scenario_ws_receives_task_update() {
             panic!("Timed out waiting for TaskUpdate WsEvent");
         }
 
-        let msg = tokio::time::timeout(Duration::from_millis(500), ws.next())
-            .await;
+        let msg = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
 
         match msg {
             Ok(Some(Ok(Message::Text(text)))) => {
@@ -460,8 +464,8 @@ async fn scenario_events_filtered_by_agent() {
             .unwrap(),
     );
 
-    use clutter_control_plane::events::{EventStatus, PipelineEvent};
     use chrono::Utc;
+    use clutter_control_plane::events::{EventStatus, PipelineEvent};
 
     let ev1 = PipelineEvent {
         agent_id: "agent-alpha".into(),
@@ -511,8 +515,8 @@ async fn scenario_events_http_agent_filter() {
     let port = listener.local_addr().unwrap().port();
     let base = format!("http://127.0.0.1:{port}");
 
-    use clutter_control_plane::events::{EventStatus, PipelineEvent};
     use chrono::Utc;
+    use clutter_control_plane::events::{EventStatus, PipelineEvent};
 
     // Pre-populate events before serving
     store
@@ -576,8 +580,8 @@ async fn scenario_failures_endpoint_filters_correctly() {
     let port = listener.local_addr().unwrap().port();
     let base = format!("http://127.0.0.1:{port}");
 
-    use clutter_control_plane::events::{EventStatus, PipelineEvent};
     use chrono::Utc;
+    use clutter_control_plane::events::{EventStatus, PipelineEvent};
 
     store
         .store_event(&PipelineEvent {
@@ -665,12 +669,20 @@ async fn scenario_store_claim_start_complete_lifecycle() {
 
     // Complete
     store
-        .complete_task(&id, Some("shipped"), Some("feat/lifecycle"), Some("https://github.com/o/r/pull/99"))
+        .complete_task(
+            &id,
+            Some("shipped"),
+            Some("feat/lifecycle"),
+            Some("https://github.com/o/r/pull/99"),
+        )
         .await
         .unwrap();
     let tasks = store.list_tasks(None).await.unwrap();
     assert_eq!(tasks[0].status, TaskStatus::Done);
-    assert_eq!(tasks[0].pr_url.as_deref(), Some("https://github.com/o/r/pull/99"));
+    assert_eq!(
+        tasks[0].pr_url.as_deref(),
+        Some("https://github.com/o/r/pull/99")
+    );
 }
 
 // ── Scenario 14: Store fail path ──────────────────────────────────────────────
@@ -841,10 +853,16 @@ async fn scenario_ws_fan_out_to_multiple_clients() {
     )
     .await;
 
-    async fn recv_broadcast(ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>) -> bool {
+    async fn recv_broadcast(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            if tokio::time::Instant::now() > deadline { return false; }
+            if tokio::time::Instant::now() > deadline {
+                return false;
+            }
             let msg = tokio::time::timeout(Duration::from_millis(500), ws.next()).await;
             if let Ok(Some(Ok(Message::Text(text)))) = msg {
                 let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -855,10 +873,7 @@ async fn scenario_ws_fan_out_to_multiple_clients() {
         }
     }
 
-    let (got1, got2) = tokio::join!(
-        recv_broadcast(&mut ws1),
-        recv_broadcast(&mut ws2),
-    );
+    let (got1, got2) = tokio::join!(recv_broadcast(&mut ws1), recv_broadcast(&mut ws2),);
     assert!(got1, "ws1 should receive the broadcast");
     assert!(got2, "ws2 should receive the broadcast");
 }
@@ -899,7 +914,10 @@ async fn scenario_knowledge_post_and_list() {
     let (status, body) = get_json(&format!("{base}/api/knowledge")).await;
     assert_eq!(status, StatusCode::OK);
     let arr = body.as_array().expect("list should be an array");
-    assert!(!arr.is_empty(), "knowledge list should contain the written chunk");
+    assert!(
+        !arr.is_empty(),
+        "knowledge list should contain the written chunk"
+    );
 
     let found = arr.iter().any(|c| {
         c["source"] == "task-99"
@@ -952,7 +970,11 @@ async fn scenario_knowledge_tag_filter() {
     let (status, body) = get_json(&format!("{base}/api/knowledge?tag=auth")).await;
     assert_eq!(status, StatusCode::OK);
     let arr = body.as_array().expect("should be an array");
-    assert_eq!(arr.len(), 1, "only the auth-tagged chunk should be returned");
+    assert_eq!(
+        arr.len(),
+        1,
+        "only the auth-tagged chunk should be returned"
+    );
     assert_eq!(arr[0]["source"], "task-auth-1");
 
     // Filter by tag "deployment"
@@ -988,14 +1010,18 @@ async fn scenario_knowledge_write_then_search_roundtrip() {
         .unwrap();
 
     // Search for the written content
-    let (status, body) = get_json(&format!("{base}/api/knowledge/search?q=SurrealDB&limit=5")).await;
+    let (status, body) =
+        get_json(&format!("{base}/api/knowledge/search?q=SurrealDB&limit=5")).await;
     assert_eq!(status, StatusCode::OK);
     let arr = body.as_array().expect("should be an array");
     assert!(!arr.is_empty(), "search should find the written chunk");
     assert_eq!(arr[0]["source"], "task-store-fix");
 
     // Unrelated term returns empty
-    let (status, body) = get_json(&format!("{base}/api/knowledge/search?q=completely-unrelated-xyz")).await;
+    let (status, body) = get_json(&format!(
+        "{base}/api/knowledge/search?q=completely-unrelated-xyz"
+    ))
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body.as_array().unwrap().len(),
@@ -1071,7 +1097,10 @@ async fn scenario_heartbeat_updates_timestamp() {
         after.updated_at,
     );
     // Status should remain in_progress
-    assert_eq!(after.status, clutter_control_plane::tasks::TaskStatus::InProgress);
+    assert_eq!(
+        after.status,
+        clutter_control_plane::tasks::TaskStatus::InProgress
+    );
 }
 
 // ── Scenario 23: Heartbeat HTTP endpoint returns 204 ─────────────────────────
