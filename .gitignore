@@ -6,9 +6,11 @@ target/
 
 # Node / frontend
 node_modules/
-dashboard/node_modules/
-dashboard/dist/
-dashboard/.vite/
+dist/
+.vite/
+
+# Turborepo
+.turbo/
 
 # Test fixtures
 test-repo/

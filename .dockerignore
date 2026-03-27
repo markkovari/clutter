@@ -5,7 +5,8 @@ docs/
 features/
 test-repo/
 helm/
-dashboard/
+apps/
+packages/
 embedder/
 ruvector.db
 .ruvector/
