@@ -3,6 +3,7 @@ mod conflicts;
 mod dashboard;
 mod docker;
 mod events;
+mod k8s;
 mod nats;
 mod pr;
 mod state;
@@ -116,6 +117,10 @@ enum Commands {
         /// Phase 4: CPU usage ceiling (0–100). Swarm won't spawn agents above this.
         #[arg(long, default_value = "80")]
         max_cpu_pct: u64,
+
+        /// Container backend: "docker" (default) or "k8s"
+        #[arg(long, default_value = "docker", env = "AGENT_BACKEND")]
+        backend: String,
     },
 
     /// Query stored events (Phase 2)
@@ -191,6 +196,10 @@ enum Commands {
         /// CPU usage ceiling (0-100); agents pause above this threshold
         #[arg(long, default_value = "80")]
         max_cpu_pct: u64,
+
+        /// Container backend: "docker" (default) or "k8s"
+        #[arg(long, default_value = "docker", env = "AGENT_BACKEND")]
+        backend: String,
     },
 
     /// Phase 3: Query the knowledge layer
@@ -323,6 +332,7 @@ async fn main() -> Result<()> {
             surreal_pass,
             base_branch,
             max_cpu_pct,
+            backend,
         } => {
             let store = Arc::new(
                 EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?,
@@ -356,8 +366,9 @@ async fn main() -> Result<()> {
             let repo = Arc::new(repo);
             let nats_url = Arc::new(nats_url);
             let base_branch = Arc::new(base_branch);
+            let backend = Arc::new(backend);
 
-            info!(agents = agent_count, "Starting swarm");
+            info!(agents = agent_count, backend = %backend, "Starting swarm");
 
             // Spawn up to `agent_count` workers; each worker loops claiming tasks
             let mut handles = Vec::new();
@@ -369,6 +380,7 @@ async fn main() -> Result<()> {
                 let repo = Arc::clone(&repo);
                 let nats_url = Arc::clone(&nats_url);
                 let base_branch = Arc::clone(&base_branch);
+                let backend = Arc::clone(&backend);
                 let broadcaster = broadcaster.clone();
 
                 let handle = tokio::spawn(async move {
@@ -380,6 +392,7 @@ async fn main() -> Result<()> {
                         &volumes,
                         &nats_url,
                         &base_branch,
+                        &backend,
                         store,
                         tracker,
                         broadcaster,
@@ -491,6 +504,7 @@ async fn main() -> Result<()> {
             default_repo,
             base_branch,
             max_cpu_pct,
+            backend,
         } => {
             let store = Arc::new(
                 EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?,
@@ -517,7 +531,7 @@ async fn main() -> Result<()> {
 
             // Embedded agent pool — spawn workers that claim tasks and run containers
             if agent_count > 0 {
-                info!(agents = agent_count, image = %image, "Starting embedded agent pool");
+                info!(agents = agent_count, image = %image, backend = %backend, "Starting embedded agent pool");
                 let conflict_tracker = Arc::new(Mutex::new(ConflictTracker::new()));
                 let volumes = Arc::new(volume);
                 let image = Arc::new(image);
@@ -526,6 +540,7 @@ async fn main() -> Result<()> {
                 );
                 let base_branch = Arc::new(base_branch);
                 let default_repo = Arc::new(default_repo);
+                let backend = Arc::new(backend);
 
                 for idx in 0..agent_count {
                     let store = Arc::clone(&store);
@@ -535,6 +550,7 @@ async fn main() -> Result<()> {
                     let nats_url_pool = Arc::clone(&nats_url_pool);
                     let base_branch = Arc::clone(&base_branch);
                     let default_repo = Arc::clone(&default_repo);
+                    let backend = Arc::clone(&backend);
                     let broadcaster = broadcaster.clone();
 
                     tokio::spawn(async move {
@@ -548,6 +564,7 @@ async fn main() -> Result<()> {
                             &volumes,
                             &nats_url_pool,
                             &base_branch,
+                            &backend,
                             store,
                             tracker,
                             broadcaster,
@@ -752,6 +769,7 @@ async fn agent_worker(
     volumes: &[String],
     nats_url: &str,
     base_branch: &str,
+    backend: &str,
     store: Arc<EventStore>,
     tracker: Arc<Mutex<ConflictTracker>>,
     broadcaster: Broadcaster,
@@ -859,25 +877,53 @@ async fn agent_worker(
             }
         }
 
-        let container = match AgentContainer::start(image, effective_repo, &container_name, volumes, &env_extra).await {
-            Ok(c) => c,
-            Err(e) => {
-                error!(agent = %agent_id, task = %task_id, "Failed to start container: {e}");
-                let _ = store.fail_task(&task_id, &e.to_string()).await;
-                continue;
-            }
-        };
-
         // Register agent as active (no files yet)
         tracker.lock().await.update(agent_id, vec![]);
 
-        // Poll loop
-        let poll_result = poll_loop_swarm(&container, poll, agent_id, &task_id, &tracker, &broadcaster).await;
+        let poll_result = if backend == "k8s" {
+            // ── Kubernetes Job backend ──────────────────────────────────────────
+            // Job name must be RFC 1123 (lowercase, max 63 chars, no underscores)
+            let job_name = container_name.replace('_', "-").to_lowercase();
+            let job_name = if job_name.len() > 63 { job_name[..63].to_string() } else { job_name };
 
-        // Cleanup container
-        if let Err(e) = container.cleanup().await {
-            warn!(agent = %agent_id, "Container cleanup failed: {e}");
-        }
+            match k8s::AgentJob::start(image, effective_repo, &job_name, &env_extra).await {
+                Ok(job) => {
+                    let result = match job.wait_for_exit().await {
+                        Ok(0) => Ok(()),
+                        Ok(code) => Err(anyhow::anyhow!("Kubernetes Job exited with code {code}")),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = job.cleanup().await {
+                        warn!(agent = %agent_id, "Job cleanup failed: {e}");
+                    }
+                    result
+                }
+                Err(e) => {
+                    error!(agent = %agent_id, task = %task_id, "Failed to create Kubernetes Job: {e}");
+                    let _ = store.fail_task(&task_id, &e.to_string()).await;
+                    tracker.lock().await.remove(agent_id);
+                    continue;
+                }
+            }
+        } else {
+            // ── Docker backend (default) ────────────────────────────────────────
+            let container = match AgentContainer::start(image, effective_repo, &container_name, volumes, &env_extra).await {
+                Ok(c) => c,
+                Err(e) => {
+                    error!(agent = %agent_id, task = %task_id, "Failed to start container: {e}");
+                    let _ = store.fail_task(&task_id, &e.to_string()).await;
+                    tracker.lock().await.remove(agent_id);
+                    continue;
+                }
+            };
+
+            let result = poll_loop_swarm(&container, poll, agent_id, &task_id, &tracker, &broadcaster).await;
+            if let Err(e) = container.cleanup().await {
+                warn!(agent = %agent_id, "Container cleanup failed: {e}");
+            }
+            result
+        };
+
         tracker.lock().await.remove(agent_id);
 
         // Check for conflicts with other active agents

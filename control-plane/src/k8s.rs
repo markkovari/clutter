@@ -1,10 +1,12 @@
 use anyhow::{Context, Result};
+use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, ServiceAccount};
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use k8s_openapi::api::rbac::v1::{Role, RoleBinding, RoleRef, Subject};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::{
     api::{Api, DeleteParams, PostParams},
+    runtime::watcher,
     Client,
 };
 use std::collections::BTreeMap;
@@ -305,6 +307,215 @@ pub async fn provision_agent_config(
 
 pub fn namespace_name(agent_id: &str) -> String {
     format!("clutter-agent-{agent_id}")
+}
+
+// ── Kubernetes Job launcher ───────────────────────────────────────────────────
+
+/// Mirrors the interface of `docker::AgentContainer` so `agent_worker` can
+/// swap backends without changing its logic.
+pub struct AgentJob {
+    client: Client,
+    namespace: String,
+    job_name: String,
+}
+
+impl AgentJob {
+    /// Create and launch a Kubernetes `batch/v1 Job` for one agent task.
+    ///
+    /// - `image`     — container image (e.g. `"clutter-agent:latest"`)
+    /// - `repo_url`  — `REPO_URL` env var injected into the container
+    /// - `name`      — unique job name (RFC 1123, max 63 chars)
+    /// - `extra_env` — additional `KEY=VALUE` strings forwarded to the container
+    ///
+    /// The job runs in the `clutter-system` namespace (created by docker-compose
+    /// side-cars; we re-use it here so agents can reach NATS + SurrealDB).
+    pub async fn start(
+        image: &str,
+        repo_url: &str,
+        name: &str,
+        extra_env: &[String],
+    ) -> Result<Self> {
+        let client = Client::try_default()
+            .await
+            .context("Failed to connect to Kubernetes")?;
+
+        let namespace = "clutter-system".to_string();
+
+        // Build env list
+        let mut env_vars: Vec<serde_json::Value> =
+            vec![serde_json::json!({ "name": "REPO_URL", "value": repo_url })];
+        for kv in extra_env {
+            if let Some((k, v)) = kv.split_once('=') {
+                env_vars.push(serde_json::json!({ "name": k, "value": v }));
+            }
+        }
+
+        // Resolve HOME for hostPath mounts
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| "/root".to_string());
+
+        let mut volume_mounts: Vec<serde_json::Value> = Vec::new();
+        let mut volumes: Vec<serde_json::Value> = Vec::new();
+
+        // ~/.claude — Claude Code OAuth session (read-only)
+        let claude_path = format!("{home}/.claude");
+        if std::path::Path::new(&claude_path).exists() {
+            volumes.push(serde_json::json!({
+                "name": "claude-config",
+                "hostPath": { "path": claude_path, "type": "Directory" }
+            }));
+            volume_mounts.push(serde_json::json!({
+                "name": "claude-config",
+                "mountPath": "/root/.claude",
+                "readOnly": true
+            }));
+        }
+
+        // ~/.ssh — SSH keys for git clone/push and gh CLI (read-only)
+        let ssh_path = format!("{home}/.ssh");
+        if std::path::Path::new(&ssh_path).exists() {
+            volumes.push(serde_json::json!({
+                "name": "ssh-keys",
+                "hostPath": { "path": ssh_path, "type": "Directory" }
+            }));
+            volume_mounts.push(serde_json::json!({
+                "name": "ssh-keys",
+                "mountPath": "/root/.ssh",
+                "readOnly": true
+            }));
+        }
+
+        // ~/.kube/config — kubectl/helm in the agent hits the host cluster
+        let kube_config_path = format!("{home}/.kube/config");
+        if std::path::Path::new(&kube_config_path).exists() {
+            volumes.push(serde_json::json!({
+                "name": "kube-config",
+                "hostPath": { "path": kube_config_path, "type": "File" }
+            }));
+            volume_mounts.push(serde_json::json!({
+                "name": "kube-config",
+                "mountPath": "/root/.kube/config",
+                "readOnly": true
+            }));
+        }
+
+        // Build the Job manifest
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {
+                "name": name,
+                "namespace": namespace,
+                "labels": {
+                    "clutter/managed": "true",
+                    "clutter/job-name": name
+                }
+            },
+            "spec": {
+                "backoffLimit": 0,          // fail fast — no retries
+                "ttlSecondsAfterFinished": 3600,  // auto-clean after 1h
+                "template": {
+                    "metadata": {
+                        "labels": { "clutter/job-name": name }
+                    },
+                    "spec": {
+                        "restartPolicy": "Never",
+                        "containers": [{
+                            "name": "agent",
+                            "image": image,
+                            "imagePullPolicy": "IfNotPresent",
+                            "env": env_vars,
+                            "volumeMounts": volume_mounts
+                        }],
+                        "volumes": volumes
+                    }
+                }
+            }
+        }))?;
+
+        let jobs_api: Api<Job> = Api::namespaced(client.clone(), &namespace);
+        jobs_api
+            .create(&PostParams::default(), &job)
+            .await
+            .context("Failed to create Kubernetes Job")?;
+
+        info!(job = %name, ns = %namespace, "Kubernetes Job created");
+
+        Ok(Self {
+            client,
+            namespace,
+            job_name: name.to_string(),
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.job_name
+    }
+
+    /// K8s Jobs don't have a single container ID; return the job name as a
+    /// logical identifier so callers that log `id()` still work.
+    pub fn id(&self) -> &str {
+        &self.job_name
+    }
+
+    /// Block until the Job succeeds or fails, returning an exit code:
+    /// `0` = success, `1` = failure.
+    ///
+    /// Uses kube's watch API — no polling.
+    pub async fn wait_for_exit(&self) -> Result<i64> {
+        use futures_util::StreamExt as _;
+
+        let jobs_api: Api<Job> = Api::namespaced(self.client.clone(), &self.namespace);
+        let name = self.job_name.clone();
+
+        let watcher_config =
+            watcher::Config::default().fields(&format!("metadata.name={name}"));
+        let mut stream = Box::pin(watcher(jobs_api, watcher_config));
+
+        loop {
+            match stream.next().await {
+                Some(Ok(watcher::Event::Apply(job))) | Some(Ok(watcher::Event::InitApply(job))) => {
+                    if let Some(status) = &job.status {
+                        if status.succeeded.unwrap_or(0) > 0 {
+                            info!(job = %name, "Kubernetes Job succeeded");
+                            return Ok(0);
+                        }
+                        if status.failed.unwrap_or(0) > 0 {
+                            info!(job = %name, "Kubernetes Job failed");
+                            return Ok(1);
+                        }
+                    }
+                }
+                Some(Ok(_)) => {} // Init, Delete, etc. — keep watching
+                Some(Err(e)) => {
+                    return Err(e).context("Job watcher stream error");
+                }
+                None => {
+                    anyhow::bail!("Job watcher ended unexpectedly for {name}");
+                }
+            }
+        }
+    }
+
+    /// Delete the Job (and its pods) when done.
+    pub async fn cleanup(&self) -> Result<()> {
+        let jobs_api: Api<Job> = Api::namespaced(self.client.clone(), &self.namespace);
+        jobs_api
+            .delete(
+                &self.job_name,
+                &DeleteParams {
+                    propagation_policy: Some(
+                        kube::api::PropagationPolicy::Foreground,
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .context("Failed to delete Kubernetes Job")?;
+        info!(job = %self.job_name, "Kubernetes Job deleted");
+        Ok(())
+    }
 }
 
 #[cfg(test)]
