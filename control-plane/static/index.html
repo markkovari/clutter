@@ -97,7 +97,8 @@
     <h2>Tasks</h2>
     <div id="tasks" class="scroll"><div class="empty">Loading…</div></div>
     <div class="add-form">
-      <input id="task-desc" placeholder="New task description…" />
+      <input id="task-repo" placeholder="https://github.com/..." style="max-width:220px;" />
+      <input id="task-desc" placeholder="Task description…" />
       <button onclick="addTask()">Add</button>
     </div>
   </section>
@@ -142,20 +143,28 @@ async function fetchTasks() {
 }
 
 async function addTask() {
-  const el = document.getElementById('task-desc');
-  const desc = el.value.trim();
+  const descEl = document.getElementById('task-desc');
+  const repoEl = document.getElementById('task-repo');
+  const desc = descEl.value.trim();
   if (!desc) return;
-  el.value = '';
+  const repo = repoEl.value.trim();
+  const body = {description: desc};
+  if (repo) body.repo_url = repo;
+  descEl.value = '';
   await fetch(`${BASE}/api/tasks`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({description: desc}),
+    body: JSON.stringify(body),
   });
   fetchTasks();
+  fetchStats();
 }
 
 document.getElementById('task-desc').addEventListener('keydown', e => {
   if (e.key === 'Enter') addTask();
+});
+document.getElementById('task-repo').addEventListener('keydown', e => {
+  if (e.key === 'Enter') document.getElementById('task-desc').focus();
 });
 
 // ── Renderers ─────────────────────────────────────────────────────────────────
@@ -168,11 +177,13 @@ function renderTasks() {
   if (!sorted.length) { el.innerHTML = '<div class="empty">No tasks yet</div>'; return; }
   el.innerHTML = sorted.map(t => {
     const pr = t.pr_url ? `<a href="${t.pr_url}" target="_blank">PR</a>` : '';
-    const branch = t.branch_name ? `<span>${t.branch_name}</span>` : '';
+    const branch = t.branch_name || '';
+    const repo = t.repo_url ? `<a href="${t.repo_url}" target="_blank" style="color:var(--muted);font-size:11px;">${t.repo_url.replace('https://github.com/','')}</a>` : '';
+    const attempts = t.attempts > 0 ? `<span style="color:var(--muted);font-size:10px;">${t.attempts}/${t.max_attempts}</span>` : '';
     return `<div class="task">
       <span class="status status-${t.status}">${t.status.replace('_',' ')}</span>
-      <span class="desc">${esc(t.description)}</span>
-      <span class="meta">${[branch ? branch.outerHTML || t.branch_name : '', pr].filter(Boolean).join(' ')}</span>
+      <span class="desc">${esc(t.description)}${repo ? '<br>' + repo : ''}</span>
+      <span class="meta">${[branch, pr, attempts].filter(Boolean).join(' ')}</span>
     </div>`;
   }).join('');
 }
