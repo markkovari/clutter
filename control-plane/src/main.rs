@@ -949,7 +949,48 @@ async fn agent_worker(
         // Register agent as active (no files yet)
         tracker.lock().await.update(agent_id, vec![]);
 
-        let poll_result = if backend == "k8s" {
+        let poll_result = if backend == "native" {
+            // ── Native backend: run agent-runner as a host process ────────────
+            // Uses the host's Claude CLI auth (OAuth), SSH keys, gh token, etc.
+            // No Docker isolation — the agent runs directly on the host.
+            use tokio::process::Command as TokioCmd;
+            let agent_runner = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("agent-runner")))
+                .unwrap_or_else(|| std::path::PathBuf::from("agent-runner"));
+
+            let mut cmd = TokioCmd::new(&agent_runner);
+            for kv in &env_extra {
+                if let Some((k, v)) = kv.split_once('=') {
+                    cmd.env(k, v);
+                }
+            }
+            // Native mode: use localhost URLs directly (no Docker networking)
+            cmd.env("NATS_URL", nats_url);
+            if !control_plane_url.is_empty() {
+                cmd.env("CONTROL_PLANE_URL", control_plane_url);
+            }
+
+            info!(agent = %agent_id, task = %task_id, "Starting native agent-runner");
+            match cmd.output().await {
+                Ok(output) => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    if !stdout.is_empty() {
+                        info!(agent = %agent_id, "stdout: {}", stdout.chars().take(200).collect::<String>());
+                    }
+                    if output.status.success() {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("Agent failed (exit {}): {}", output.status, stderr.chars().take(500).collect::<String>()))
+                    }
+                }
+                Err(e) => {
+                    error!(agent = %agent_id, "Failed to spawn agent-runner: {e}");
+                    Err(e.into())
+                }
+            }
+        } else if backend == "k8s" {
             // ── Kubernetes Job backend ──────────────────────────────────────────
             // Job name must be RFC 1123 (lowercase, max 63 chars, no underscores)
             let job_name = container_name.replace('_', "-").to_lowercase();
