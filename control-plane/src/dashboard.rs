@@ -26,26 +26,25 @@ pub struct AppState {
     pub broadcaster: Broadcaster,
 }
 
-pub async fn serve(store: Arc<EventStore>, broadcaster: Broadcaster, port: u16) -> anyhow::Result<()> {
+/// Build the Axum router — exposed for integration tests.
+pub fn build_router(store: Arc<EventStore>, broadcaster: Broadcaster) -> Router {
     let state = AppState { store, broadcaster };
 
-    let app = Router::new()
-        // Dashboard WebSocket — browser connects here for live events
+    Router::new()
         .route("/ws", get(ws_handler))
-        // Task queue
         .route("/api/tasks", get(list_tasks).post(create_task))
         .route("/api/tasks/:id", patch(patch_task))
-        // Events
         .route("/api/events", get(list_events))
         .route("/api/events/failures", get(list_failures))
-        // Knowledge search
         .route("/api/knowledge/search", get(search_knowledge))
-        // Conversation ingest — called by agent runner
         .route("/api/conversation", post(ingest_conversation))
-        // Health
         .route("/api/health", get(health))
         .layer(CorsLayer::permissive())
-        .with_state(state);
+        .with_state(state)
+}
+
+pub async fn serve(store: Arc<EventStore>, broadcaster: Broadcaster, port: u16) -> anyhow::Result<()> {
+    let app = build_router(store, broadcaster);
 
     let addr = format!("0.0.0.0:{port}");
     info!(addr = %addr, "Dashboard API + WebSocket listening");

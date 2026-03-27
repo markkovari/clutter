@@ -162,10 +162,11 @@ impl EventStore {
 
     /// Create a new task in the queue.
     pub async fn create_task(&self, task: &Task) -> Result<String> {
-        let mut result = self
-            .db
+        // Generate a simple alphanumeric ID (no hyphens) so type::thing round-trips cleanly
+        let task_id = uuid::Uuid::new_v4().simple().to_string();
+        self.db
             .query(
-                "CREATE tasks SET
+                "CREATE type::thing('tasks', $task_id) SET
                     description = $description,
                     status = $status,
                     claimed_by = NONE,
@@ -173,26 +174,14 @@ impl EventStore {
                     branch_name = NONE,
                     pr_url = NONE,
                     created_at = time::now(),
-                    updated_at = time::now()
-                RETURN meta::id(id) AS id",
+                    updated_at = time::now()",
             )
+            .bind(("task_id", task_id.clone()))
             .bind(("description", task.description.clone()))
             .bind(("status", task.status.to_string()))
             .await
             .context("Failed to create task")?;
-
-        // Extract the string id from the RETURN clause
-        #[derive(serde::Deserialize)]
-        struct IdRow {
-            id: String,
-        }
-        let rows: Vec<IdRow> = result.take(0).context("Failed to get task id")?;
-        let id = rows
-            .into_iter()
-            .next()
-            .map(|r| r.id)
-            .unwrap_or_else(|| "unknown".to_string());
-        Ok(id)
+        Ok(task_id)
     }
 
     /// List tasks filtered by optional status.
@@ -257,18 +246,13 @@ impl EventStore {
 
     /// Mark a task as in_progress.
     pub async fn start_task(&self, task_id: &str, agent_id: &str) -> Result<()> {
-        let now = chrono::Utc::now();
+        // Inline string values; use time::now() for datetime (kv-mem rejects string datetime literals)
+        let agent_escaped = agent_id.replace('\'', "\\'");
+        let q = format!(
+            "UPDATE tasks SET status = 'in_progress', claimed_by = '{agent_escaped}', updated_at = time::now() WHERE meta::id(id) = '{task_id}'"
+        );
         self.db
-            .query(
-                "UPDATE type::thing('tasks', $id) SET
-                    status = 'in_progress',
-                    claimed_by = $agent_id,
-                    updated_at = $now
-                WHERE claimed_by = $agent_id",
-            )
-            .bind(("id", task_id.to_string()))
-            .bind(("agent_id", agent_id.to_string()))
-            .bind(("now", now))
+            .query(q)
             .await
             .context("Failed to start task")?;
         Ok(())
@@ -282,21 +266,17 @@ impl EventStore {
         branch_name: Option<&str>,
         pr_url: Option<&str>,
     ) -> Result<()> {
-        let now = chrono::Utc::now();
+        let now = chrono::Utc::now().to_rfc3339();
+        let result_lit = surql_option_str(result);
+        let branch_lit = surql_option_str(branch_name);
+        let pr_lit = surql_option_str(pr_url);
+        // Inline all values — kv-mem: multiple .bind() calls break WHERE meta::id() matching
+        // Use time::now() for updated_at to avoid datetime parsing issues with string literals
+        let q = format!(
+            "UPDATE tasks SET status = 'done', result = {result_lit}, branch_name = {branch_lit}, pr_url = {pr_lit}, updated_at = time::now() WHERE meta::id(id) = '{task_id}'"
+        );
         self.db
-            .query(
-                "UPDATE type::thing('tasks', $id) SET
-                    status = 'done',
-                    result = $result,
-                    branch_name = $branch_name,
-                    pr_url = $pr_url,
-                    updated_at = $now",
-            )
-            .bind(("id", task_id.to_string()))
-            .bind(("result", result.map(|s| s.to_string())))
-            .bind(("branch_name", branch_name.map(|s| s.to_string())))
-            .bind(("pr_url", pr_url.map(|s| s.to_string())))
-            .bind(("now", now))
+            .query(&q)
             .await
             .context("Failed to complete task")?;
         Ok(())
@@ -304,17 +284,12 @@ impl EventStore {
 
     /// Mark a task as failed with a reason.
     pub async fn fail_task(&self, task_id: &str, reason: &str) -> Result<()> {
-        let now = chrono::Utc::now();
+        let reason_escaped = reason.replace('\'', "\\'");
+        let q = format!(
+            "UPDATE tasks SET status = 'failed', result = '{reason_escaped}', updated_at = time::now() WHERE meta::id(id) = '{task_id}'"
+        );
         self.db
-            .query(
-                "UPDATE type::thing('tasks', $id) SET
-                    status = 'failed',
-                    result = $result,
-                    updated_at = $now",
-            )
-            .bind(("id", task_id.to_string()))
-            .bind(("result", reason.to_string()))
-            .bind(("now", now))
+            .query(q)
             .await
             .context("Failed to fail task")?;
         Ok(())
@@ -374,6 +349,14 @@ pub struct KnowledgeChunk {
 }
 
 use serde::{Deserialize, Serialize};
+
+/// Render an Option<&str> as a SurrealDB string literal or NONE.
+fn surql_option_str(v: Option<&str>) -> String {
+    match v {
+        Some(s) => format!("'{}'", s.replace('\'', "\\'")),
+        None => "NONE".to_string(),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -533,5 +516,22 @@ mod tests {
         let results = store.search_knowledge("NgRx", 10).await.unwrap();
         assert_eq!(results.len(), 1);
         assert!(results[0].content.contains("NgRx"));
+    }
+
+    #[tokio::test]
+    async fn test_complete_task() {
+        let store = test_store().await;
+        let id = store.create_task(&Task::new("test patch")).await.unwrap();
+
+        store
+            .complete_task(&id, Some("ok"), Some("agent-1/branch"), Some("https://github.com/org/repo/pull/1"))
+            .await
+            .unwrap();
+
+        let tasks = store.list_tasks(None).await.unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, TaskStatus::Done);
+        assert_eq!(tasks[0].pr_url.as_deref(), Some("https://github.com/org/repo/pull/1"));
+        assert_eq!(tasks[0].branch_name.as_deref(), Some("agent-1/branch"));
     }
 }
