@@ -7,15 +7,16 @@ import { Card, CardContent } from "@/components/ui/card";
 import { StatusBadge } from "@/components/ui/badge";
 import { TaskDetail } from "@/components/task-detail";
 import { KnowledgeSearch } from "@/components/knowledge-search";
+import { ResourceMonitorPanel } from "@/components/resource-monitor";
 import { useWebSocket } from "@/hooks/use-websocket";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import type { Task, PipelineEvent, ConversationTurn, AgentStatusEvent, WsEvent } from "@/lib/types";
+import type { Task, PipelineEvent, ConversationTurn, AgentStatusEvent, ResourceMetricsEvent, WsEvent } from "@/lib/types";
 
 const MAX_CONV_TURNS = 200;
 
-type MobileView = "tasks" | "agents" | "knowledge" | "failures";
+type MobileView = "tasks" | "agents" | "system" | "knowledge" | "failures";
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { refetchInterval: 15_000, retry: 1 } },
@@ -25,6 +26,7 @@ function Dashboard() {
   const isMobile = useIsMobile();
   const qc = useQueryClient();
   const [mobileView, setMobileView] = useState<MobileView>("tasks");
+  const [resourceMetrics, setResourceMetrics] = useState<ResourceMetricsEvent | null>(null);
 
   // ── Server state via React Query ────────────────────────────────────────
   const { data: tasks = [], isLoading } = useQuery({ queryKey: ["tasks"], queryFn: api.tasks.list });
@@ -110,6 +112,10 @@ function Dashboard() {
           next.set(event.task_id, [...(next.get(event.task_id) ?? []), ...event.lines].slice(-500));
           return next;
         });
+        break;
+      }
+      case "resource_metrics": {
+        setResourceMetrics(event);
         break;
       }
     }
@@ -391,18 +397,27 @@ function Dashboard() {
 
       {summaryCards}
 
+      {/* System resources — always visible on desktop, tab on mobile */}
+      {!isMobile && (
+        <div className="mb-8">
+          <ResourceMonitorPanel metrics={resourceMetrics} isMobile={isMobile} />
+        </div>
+      )}
+
       {/* Mobile: bottom nav + views */}
       {isMobile ? (
         <>
           <div className="fixed bottom-0 left-0 right-0 flex bg-background border-t z-40">
             {navTab("Tasks", "tasks", tasks.length)}
             {navTab("Agents", "agents", agents.length)}
+            {navTab("System", "system")}
             {navTab("Search", "knowledge")}
             {navTab("Fails", "failures", failures.length)}
           </div>
 
           {mobileView === "tasks" && taskList}
           {mobileView === "agents" && agentPanel}
+          {mobileView === "system" && <ResourceMonitorPanel metrics={resourceMetrics} isMobile={isMobile} />}
           {mobileView === "knowledge" && <KnowledgeSearch />}
           {mobileView === "failures" && failuresPanel}
         </>

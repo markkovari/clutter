@@ -7,6 +7,7 @@ pub mod events;
 pub mod k8s;
 pub mod nats;
 pub mod pr;
+pub mod resources;
 pub mod state;
 pub mod store;
 pub mod tasks;

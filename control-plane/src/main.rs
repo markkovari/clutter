@@ -6,6 +6,7 @@ mod events;
 mod k8s;
 mod nats;
 mod pr;
+mod resources;
 mod state;
 mod store;
 mod tasks;
@@ -400,6 +401,14 @@ async fn main() -> Result<()> {
                 });
             }
 
+            // Resource monitor for swarm mode (no Docker stats — no HTTP server)
+            let resource_monitor = crate::resources::ResourceMonitor::new();
+            resource_monitor.spawn_collector(
+                Duration::from_secs(5),
+                broadcaster.clone(),
+                bollard::Docker::connect_with_local_defaults().ok(),
+            );
+
             // Spawn up to `agent_count` workers; each worker loops claiming tasks
             let mut handles = Vec::new();
             for idx in 0..agent_count {
@@ -413,6 +422,7 @@ async fn main() -> Result<()> {
                 let backend = Arc::clone(&backend);
                 let control_plane_url = Arc::clone(&control_plane_url);
                 let broadcaster = broadcaster.clone();
+                let monitor = resource_monitor.clone();
 
                 let handle = tokio::spawn(async move {
                     let agent_id = format!("agent-{}", idx + 1);
@@ -430,6 +440,7 @@ async fn main() -> Result<()> {
                         broadcaster,
                         poll,
                         max_cpu_pct,
+                        monitor,
                     )
                     .await;
                 });
@@ -587,6 +598,15 @@ async fn main() -> Result<()> {
             // Constructed from the bound port so agents always reach this process.
             let self_url = Arc::new(format!("http://127.0.0.1:{port}"));
 
+            // Resource monitor — cross-platform CPU + memory tracking
+            let resource_monitor = crate::resources::ResourceMonitor::new();
+            let docker_for_metrics = bollard::Docker::connect_with_local_defaults().ok();
+            resource_monitor.spawn_collector(
+                Duration::from_secs(5),
+                broadcaster.clone(),
+                docker_for_metrics,
+            );
+
             // Embedded agent pool — spawn workers that claim tasks and run containers
             if agent_count > 0 {
                 info!(agents = agent_count, image = %image, backend = %backend, "Starting embedded agent pool");
@@ -613,11 +633,10 @@ async fn main() -> Result<()> {
                     let backend = Arc::clone(&backend);
                     let self_url = Arc::clone(&self_url);
                     let broadcaster = broadcaster.clone();
+                    let monitor = resource_monitor.clone();
 
                     tokio::spawn(async move {
                         let agent_id = format!("agent-{}", idx + 1);
-                        // Use default_repo as the fallback repo for tasks that
-                        // don't carry their own repo_url.
                         agent_worker(
                             &agent_id,
                             &image,
@@ -632,13 +651,14 @@ async fn main() -> Result<()> {
                             broadcaster,
                             Duration::from_secs(2),
                             max_cpu_pct,
+                            monitor,
                         )
                         .await;
                     });
                 }
             }
 
-            dashboard::serve(store, broadcaster, port, nats_url).await
+            dashboard::serve(store, broadcaster, port, nats_url, Some(resource_monitor)).await
         }
 
         // ── Phase 3: task queue management ────────────────────────────────────
@@ -834,6 +854,7 @@ async fn agent_worker(
     broadcaster: Broadcaster,
     poll: Duration,
     max_cpu_pct: u64,
+    resource_monitor: crate::resources::ResourceMonitor,
 ) {
     // Connect to NATS for event-driven task dispatch (best-effort; falls back to polling)
     let nats_client = crate::nats::connect(nats_url).await.ok();
@@ -848,18 +869,15 @@ async fn agent_worker(
     let nats_sub = nats_sub.map(|s| tokio::sync::Mutex::new(s));
 
     loop {
-        // Phase 4: resource-aware — check CPU headroom before claiming
-        if let Some(pct) = system_cpu_usage().await {
-            if pct >= max_cpu_pct {
-                warn!(
-                    agent = %agent_id,
-                    cpu_pct = pct,
-                    max = max_cpu_pct,
-                    "CPU above threshold, waiting before claiming next task"
-                );
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                continue;
-            }
+        // Resource-aware scheduling: Fibonacci backoff under CPU or memory pressure
+        if let Some(backoff) = resource_monitor.check_pressure(max_cpu_pct, 90).await {
+            warn!(
+                agent = %agent_id,
+                backoff_ms = backoff.as_millis() as u64,
+                "Resource pressure — backing off before claiming next task"
+            );
+            tokio::time::sleep(backoff).await;
+            continue;
         }
 
         // Try to claim the next open task
@@ -1356,31 +1374,4 @@ fn flush_logs(
     }
 }
 
-// ── Phase 4: resource-aware scheduling ───────────────────────────────────────
-
-/// Returns the current system CPU usage percentage (0–100), or None if unavailable.
-/// Uses /proc/stat on Linux; falls back to None on macOS (where the swarm is dev-only).
-async fn system_cpu_usage() -> Option<u64> {
-    // Read /proc/stat if available (Linux inside Docker / CI)
-    let content = tokio::fs::read_to_string("/proc/stat").await.ok()?;
-    let line = content.lines().next()?; // "cpu  ..."
-    let nums: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .filter_map(|s| s.parse().ok())
-        .collect();
-
-    if nums.len() < 4 {
-        return None;
-    }
-
-    let idle = nums[3];
-    let total: u64 = nums.iter().sum();
-    if total == 0 {
-        return None;
-    }
-
-    // This is a point-in-time snapshot, not a delta — good enough for a soft ceiling
-    let used = total - idle;
-    Some((used * 100) / total)
-}
+// system_cpu_usage() removed — replaced by ResourceMonitor in resources.rs

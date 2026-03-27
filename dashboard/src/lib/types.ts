@@ -48,9 +48,25 @@ export interface KnowledgeChunk {
   created_at: string;
 }
 
+export interface AgentResourceSnapshot {
+  agent_id: string;
+  cpu_pct: number;
+  memory_mb: number;
+}
+
+export interface ResourceMetricsEvent {
+  system_cpu_pct: number;
+  system_memory_pct: number;
+  system_memory_used_mb: number;
+  system_memory_total_mb: number;
+  agents: AgentResourceSnapshot[];
+  timestamp: string;
+}
+
 export type WsEvent =
   | ({ type: "conversation_turn" } & ConversationTurn)
   | ({ type: "pipeline_event" } & PipelineEvent)
   | ({ type: "task_update" } & { task_id: string; status: string; pr_url: string | null; branch_name: string | null })
   | ({ type: "agent_status" } & AgentStatusEvent)
-  | ({ type: "system_log" } & SystemLogEvent);
+  | ({ type: "system_log" } & SystemLogEvent)
+  | ({ type: "resource_metrics" } & ResourceMetricsEvent);
