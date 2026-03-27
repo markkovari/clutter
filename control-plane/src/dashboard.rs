@@ -17,6 +17,7 @@ use tower_http::{cors::CorsLayer, services::ServeDir};
 use tracing::info;
 
 use crate::broadcast::{Broadcaster, WsEvent};
+use crate::resources::ResourceMonitor;
 use crate::store::EventStore;
 use crate::tasks::Task;
 
@@ -26,23 +27,26 @@ pub struct AppState {
     pub broadcaster: Broadcaster,
     /// NATS URL for task-available notifications (None = no NATS)
     pub nats_url: Option<String>,
+    pub resource_monitor: Option<ResourceMonitor>,
 }
 
 #[allow(dead_code)]
 /// Build the Axum router — exposed for integration tests.
 pub fn build_router(store: Arc<EventStore>, broadcaster: Broadcaster) -> Router {
-    build_router_with_nats(store, broadcaster, None)
+    build_router_with_nats(store, broadcaster, None, None)
 }
 
 pub fn build_router_with_nats(
     store: Arc<EventStore>,
     broadcaster: Broadcaster,
     nats_url: Option<String>,
+    resource_monitor: Option<ResourceMonitor>,
 ) -> Router {
     let state = AppState {
         store,
         broadcaster,
         nats_url,
+        resource_monitor,
     };
 
     // Serve static files from ./static if the directory exists, falling back
@@ -77,6 +81,7 @@ pub fn build_router_with_nats(
         .route("/api/knowledge/search", get(search_knowledge))
         .route("/api/conversation", post(ingest_conversation))
         .route("/api/agents/:id/kill", post(kill_agent))
+        .route("/api/metrics", get(metrics))
         .route("/api/stats", get(stats))
         .route("/api/health", get(health))
         .nest_service("/", ServeDir::new(serve_dir))
@@ -89,8 +94,9 @@ pub async fn serve(
     broadcaster: Broadcaster,
     port: u16,
     nats_url: Option<String>,
+    resource_monitor: Option<ResourceMonitor>,
 ) -> anyhow::Result<()> {
-    let app = build_router_with_nats(store, broadcaster, nats_url);
+    let app = build_router_with_nats(store, broadcaster, nats_url, resource_monitor);
 
     let addr = format!("0.0.0.0:{port}");
     info!(addr = %addr, "Dashboard API + WebSocket listening");
@@ -454,6 +460,22 @@ async fn stats(
 
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status": "ok"}))
+}
+
+// ── Resource metrics ─────────────────────────────────────────────────────────
+
+async fn metrics(
+    State(state): State<AppState>,
+) -> Result<Json<crate::resources::MetricsSnapshot>, (StatusCode, String)> {
+    let monitor = state.resource_monitor.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Resource monitor not enabled".to_string(),
+    ))?;
+
+    monitor.snapshot().await.map(Json).ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "No metrics available yet".to_string(),
+    ))
 }
 
 // ── Agent kill ───────────────────────────────────────────────────────────────
