@@ -401,12 +401,26 @@ async fn main() -> Result<()> {
                 });
             }
 
-            // Resource monitor for swarm mode (no Docker stats — no HTTP server)
+            // Resource monitor for swarm mode
             let resource_monitor = crate::resources::ResourceMonitor::new();
+            let metrics_backend = if backend.as_str() == "k8s" {
+                match kube::Client::try_default().await {
+                    Ok(client) => crate::resources::MetricsBackend::Kubernetes(client),
+                    Err(_) => match bollard::Docker::connect_with_local_defaults() {
+                        Ok(d) => crate::resources::MetricsBackend::Docker(d),
+                        Err(_) => crate::resources::MetricsBackend::None,
+                    },
+                }
+            } else {
+                match bollard::Docker::connect_with_local_defaults() {
+                    Ok(d) => crate::resources::MetricsBackend::Docker(d),
+                    Err(_) => crate::resources::MetricsBackend::None,
+                }
+            };
             resource_monitor.spawn_collector(
                 Duration::from_secs(5),
                 broadcaster.clone(),
-                bollard::Docker::connect_with_local_defaults().ok(),
+                metrics_backend,
             );
 
             // Spawn up to `agent_count` workers; each worker loops claiming tasks
@@ -598,13 +612,26 @@ async fn main() -> Result<()> {
             // Constructed from the bound port so agents always reach this process.
             let self_url = Arc::new(format!("http://127.0.0.1:{port}"));
 
-            // Resource monitor — cross-platform CPU + memory tracking
+            // Resource monitor — K8s metrics when backend=k8s, Docker stats otherwise
             let resource_monitor = crate::resources::ResourceMonitor::new();
-            let docker_for_metrics = bollard::Docker::connect_with_local_defaults().ok();
+            let metrics_backend = if backend.as_str() == "k8s" {
+                match kube::Client::try_default().await {
+                    Ok(client) => crate::resources::MetricsBackend::Kubernetes(client),
+                    Err(_) => match bollard::Docker::connect_with_local_defaults() {
+                        Ok(d) => crate::resources::MetricsBackend::Docker(d),
+                        Err(_) => crate::resources::MetricsBackend::None,
+                    },
+                }
+            } else {
+                match bollard::Docker::connect_with_local_defaults() {
+                    Ok(d) => crate::resources::MetricsBackend::Docker(d),
+                    Err(_) => crate::resources::MetricsBackend::None,
+                }
+            };
             resource_monitor.spawn_collector(
                 Duration::from_secs(5),
                 broadcaster.clone(),
-                docker_for_metrics,
+                metrics_backend,
             );
 
             // Embedded agent pool — spawn workers that claim tasks and run containers

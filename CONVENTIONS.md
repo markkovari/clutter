@@ -17,7 +17,7 @@ Types:
 - `ci` — CI/CD changes
 - `style` — formatting, whitespace (no logic change)
 
-Scopes: `dashboard`, `control-plane`, `agent-runner`, `agent-image`, `embedder`, `helm`, `docs`
+Scopes: `dashboard`, `ui`, `types`, `control-plane`, `agent-runner`, `agent-image`, `embedder`, `helm`, `docs`, `workspace`
 
 Examples:
 ```
@@ -36,10 +36,14 @@ refactor(dashboard): extract task detail into separate component
 
 ## Code
 
-### Dashboard (React/TypeScript)
+### Frontend (pnpm workspace + Turborepo)
 
+- **Monorepo**: pnpm workspaces with Turborepo task orchestration
+- **Packages**: `@clutter/types` (shared types), `@clutter/ui` (shared UI components)
+- **Apps**: `@clutter/dashboard` (Vite + React)
+- **Architecture**: Feature-based folders (`features/`), dumb presentational components, business logic in hooks (`hooks/`), thin layout orchestrator
 - React Query for server state
-- shadcn/ui for components
+- shadcn/ui components in `@clutter/ui`
 - Tailwind CSS for styling
 - Mobile-first responsive design
 - Big, readable fonts and touch-friendly targets (min 44px)

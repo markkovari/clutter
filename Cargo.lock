@@ -974,6 +974,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures-util",
+ "http",
  "k8s-openapi",
  "kube",
  "reqwest",

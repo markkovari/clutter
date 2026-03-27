@@ -47,19 +47,20 @@ jobs:
   dashboard:
     name: Dashboard
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: dashboard
     steps:
       - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
 
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: pnpm
 
-      - run: npm ci
-      - run: npx oxlint src/
-      - run: npm run build
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @clutter/dashboard lint
+      - run: pnpm --filter @clutter/dashboard typecheck
+      - run: pnpm turbo build
 
   docker:
     name: Docker (${{ matrix.image.name }})
@@ -74,8 +75,8 @@ jobs:
             context: .
             file: control-plane/Dockerfile
           - name: dashboard
-            context: dashboard
-            file: dashboard/Dockerfile
+            context: .
+            file: apps/dashboard/Dockerfile
           - name: agent-image
             context: .
             file: agent-image/Dockerfile
