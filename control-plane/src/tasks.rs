@@ -1,6 +1,32 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// A project groups related tasks and provides a default repo URL.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Project {
+    pub id: Option<String>,
+    pub name: String,
+    pub repo_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Project {
+    pub fn new(name: impl Into<String>, repo_url: impl Into<String>) -> Self {
+        let now = Utc::now();
+        Self {
+            id: None,
+            name: name.into(),
+            repo_url: repo_url.into(),
+            description: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
 /// A unit of work that agents can claim and execute.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Task {
@@ -9,6 +35,9 @@ pub struct Task {
     /// Git repository URL the agent should clone and work in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_url: Option<String>,
+    /// Project this task belongs to (optional for backward compat).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub status: TaskStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claimed_by: Option<String>,
@@ -72,6 +101,7 @@ impl Task {
             id: None,
             description: description.into(),
             repo_url: None,
+            project_id: None,
             status: TaskStatus::Open,
             claimed_by: None,
             result: None,
@@ -86,6 +116,11 @@ impl Task {
 
     pub fn with_repo(mut self, repo_url: impl Into<String>) -> Self {
         self.repo_url = Some(repo_url.into());
+        self
+    }
+
+    pub fn with_project(mut self, project_id: impl Into<String>) -> Self {
+        self.project_id = Some(project_id.into());
         self
     }
 }
