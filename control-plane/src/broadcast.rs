@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::resources::AgentResourceSnapshot;
+
 /// A single event pushed over WebSocket to the dashboard.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -37,6 +39,14 @@ pub enum WsEvent {
         task_id: String,
         /// New log lines since last poll
         lines: Vec<String>,
+    },
+    ResourceMetrics {
+        system_cpu_pct: f32,
+        system_memory_pct: f32,
+        system_memory_used_mb: u64,
+        system_memory_total_mb: u64,
+        agents: Vec<AgentResourceSnapshot>,
+        timestamp: String,
     },
 }
 
