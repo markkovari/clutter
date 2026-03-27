@@ -56,7 +56,34 @@ impl AgentContainer {
 
         // Mount SSH keys so the agent can clone/push via SSH without any token.
         // git is configured (in the Dockerfile) to rewrite https → ssh for github.com.
-        try_mount(home.join(".ssh"), "/root/.ssh", "ro");
+        //
+        // The host SSH config uses absolute paths like /Users/<user>/.ssh/<key>
+        // which won't resolve inside the container (mounted at /root/.ssh).
+        // We mount the directory and generate a container-adapted SSH config.
+        let ssh_dir = home.join(".ssh");
+        if ssh_dir.exists() {
+            binds.push(format!("{}:/root/.ssh-host:ro", ssh_dir.to_string_lossy()));
+
+            // Generate a container SSH config that rewrites key paths
+            let ssh_config_path = std::env::temp_dir().join(format!("clutter-ssh-{name}"));
+            if let Ok(host_config) = std::fs::read_to_string(ssh_dir.join("config")) {
+                let home_str = home.to_string_lossy();
+                let container_config = host_config.replace(&*home_str, "/root");
+                // Also fix paths that reference .ssh directly
+                let container_config = container_config.replace("/root/.ssh", "/root/.ssh-host");
+                let _ = std::fs::write(&ssh_config_path, container_config);
+                binds.push(format!("{}:/root/.ssh/config:ro", ssh_config_path.to_string_lossy()));
+            }
+
+            // Mount known_hosts if it exists
+            let known_hosts = ssh_dir.join("known_hosts");
+            if known_hosts.exists() {
+                binds.push(format!("{}:/root/.ssh/known_hosts:ro", known_hosts.to_string_lossy()));
+            }
+
+            // Mount all key files individually (they're in the -host dir, config points there)
+            // The generated config references /root/.ssh-host/<keyname>
+        }
 
         // Mount Docker socket so the agent can build images for the cluster.
         binds.push("/var/run/docker.sock:/var/run/docker.sock".to_string());

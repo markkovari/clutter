@@ -1005,6 +1005,16 @@ async fn agent_worker(
             Ok(()) => {
                 info!(agent = %agent_id, task = %task_id, "Task completed successfully");
 
+                // Store success event so clicking the task in the UI shows completion
+                let _ = store.store_event(&crate::events::PipelineEvent {
+                    agent_id: agent_id.to_string(),
+                    task_id: task_id.clone(),
+                    stage: format!("attempt-{}", task.attempts),
+                    status: crate::events::EventStatus::Success,
+                    error: None,
+                    timestamp: chrono::Utc::now(),
+                }).await;
+
                 // Attempt PR creation if base_branch is set
                 let pr_url: Option<String> = if !base_branch.is_empty() {
                     info!(
@@ -1052,6 +1062,17 @@ async fn agent_worker(
             }
             Err(e) => {
                 error!(agent = %agent_id, task = %task_id, "Task failed: {e}");
+
+                // Store each attempt as a pipeline event so the UI shows retry history
+                let error_summary: String = e.to_string().chars().take(500).collect();
+                let _ = store.store_event(&crate::events::PipelineEvent {
+                    agent_id: agent_id.to_string(),
+                    task_id: task_id.clone(),
+                    stage: format!("attempt-{}", task.attempts),
+                    status: crate::events::EventStatus::Failed,
+                    error: Some(error_summary.clone()),
+                    timestamp: chrono::Utc::now(),
+                }).await;
 
                 // Auto-retry: if we haven't exhausted max_attempts, requeue
                 let can_retry = task.attempts < task.max_attempts;
