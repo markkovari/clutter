@@ -503,5 +503,7 @@ async fn kill_agent(
     });
 
     info!(agent = %agent_id, tasks_killed = killed, "Agent killed via dashboard");
-    Ok(Json(serde_json::json!({"agent_id": agent_id, "tasks_failed": killed})))
+    Ok(Json(
+        serde_json::json!({"agent_id": agent_id, "tasks_failed": killed}),
+    ))
 }
