@@ -34,6 +34,7 @@ impl EventStore {
         Ok(Self { db })
     }
 
+    #[allow(dead_code)]
     /// Connect to a file-backed SurrealDB instance (for testing).
     ///
     /// Creates a temporary directory and opens a `surrealkv://` database there.

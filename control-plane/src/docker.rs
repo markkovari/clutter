@@ -254,14 +254,17 @@ impl AgentContainer {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn name(&self) -> &str {
         &self.container_name
     }
 
+    #[allow(dead_code)]
     pub fn id(&self) -> &str {
         &self.container_id
     }
 
+    #[allow(dead_code)]
     /// Block until the container exits, returning its exit code.
     /// Uses Docker's wait API — no polling, purely event-driven.
     pub async fn wait_for_exit(&self) -> Result<i64> {
