@@ -48,6 +48,7 @@ pub fn build_router_with_nats(
         .route("/api/tasks/:id/events", get(list_task_events))
         .route("/api/events", get(list_events))
         .route("/api/events/failures", get(list_failures))
+        .route("/api/knowledge", get(list_knowledge).post(create_knowledge))
         .route("/api/knowledge/search", get(search_knowledge))
         .route("/api/conversation", post(ingest_conversation))
         .route("/api/health", get(health))
@@ -347,11 +348,48 @@ struct KnowledgeQuery {
     limit: Option<usize>,
 }
 
-#[derive(Serialize)]
-struct KnowledgeResult {
+#[derive(Deserialize)]
+struct KnowledgeListQuery {
+    tag: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct CreateKnowledgeBody {
     content: String,
     source: String,
-    tags: Vec<String>,
+    tags: Option<Vec<String>>,
+}
+
+async fn list_knowledge(
+    State(state): State<AppState>,
+    Query(q): Query<KnowledgeListQuery>,
+) -> Result<Json<Vec<crate::store::KnowledgeChunk>>, (StatusCode, String)> {
+    state
+        .store
+        .list_knowledge(q.tag.as_deref(), q.limit.unwrap_or(50))
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn create_knowledge(
+    State(state): State<AppState>,
+    Json(body): Json<CreateKnowledgeBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let tags: Vec<&str> = body
+        .tags
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.as_str())
+        .collect();
+    state
+        .store
+        .store_knowledge(&body.content, &body.source, &tags)
+        .await
+        .map(|_| StatusCode::CREATED)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 async fn search_knowledge(

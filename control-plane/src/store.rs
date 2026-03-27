@@ -382,6 +382,29 @@ impl EventStore {
         Ok(())
     }
 
+    /// List knowledge chunks, optionally filtered by tag, ordered newest first.
+    pub async fn list_knowledge(&self, tag: Option<&str>, limit: usize) -> Result<Vec<KnowledgeChunk>> {
+        let mut result = if let Some(t) = tag {
+            self.db
+                .query(
+                    "SELECT * FROM knowledge WHERE $tag IN tags
+                     ORDER BY created_at DESC LIMIT $limit",
+                )
+                .bind(("tag", t.to_string()))
+                .bind(("limit", limit))
+                .await
+                .context("Failed to list knowledge")?
+        } else {
+            self.db
+                .query("SELECT * FROM knowledge ORDER BY created_at DESC LIMIT $limit")
+                .bind(("limit", limit))
+                .await
+                .context("Failed to list knowledge")?
+        };
+        let chunks: Vec<KnowledgeChunk> = result.take(0).context("Failed to deserialize knowledge")?;
+        Ok(chunks)
+    }
+
     /// Search knowledge by keyword (simple CONTAINS search for Phase 3).
     pub async fn search_knowledge(&self, query: &str, limit: usize) -> Result<Vec<KnowledgeChunk>> {
         let mut result = self

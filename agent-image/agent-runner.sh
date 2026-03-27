@@ -496,7 +496,19 @@ if [ -n "$CONTROL_PLANE_URL" ]; then
         2>/dev/null || true
 fi
 
-# ── 9. Done ───────────────────────────────────────────────────────────────────
+# ── 9. Write knowledge ────────────────────────────────────────────────────────
+if [ -n "$CONTROL_PLANE_URL" ]; then
+    knowledge_content="Task '${TASK_DESCRIPTION}' completed by ${AGENT_ID} on branch ${GIT_BRANCH}. Iterations: ${iteration}. PR: ${PR_URL:-none}. Summary: $(echo "$impl_response" | head -5 | tr '\n' ' ')"
+    knowledge_tags='["task","success","'"${AGENT_ID}"'"]'
+    [ -n "$PR_URL" ] && knowledge_tags='["task","success","pr","'"${AGENT_ID}"'"]'
+    curl -sf -X POST "$CONTROL_PLANE_URL/api/knowledge" \
+        -H "Content-Type: application/json" \
+        -d "{\"content\": $(printf '%s' "$knowledge_content" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'), \"source\": \"${TASK_ID}\", \"tags\": ${knowledge_tags}}" \
+        2>/dev/null || log "WARNING: failed to write knowledge chunk"
+    log "Knowledge chunk written"
+fi
+
+# ── 10. Done ──────────────────────────────────────────────────────────────────
 log "Done. PR: ${PR_URL:-none}  Iterations: ${iteration}"
 write_state "done"
 publish_event "pipeline" "success"
