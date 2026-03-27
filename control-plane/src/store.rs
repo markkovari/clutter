@@ -70,9 +70,18 @@ impl EventStore {
             "DEFINE FIELD IF NOT EXISTS status ON events TYPE string",
             "DEFINE FIELD IF NOT EXISTS error ON events TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS timestamp ON events TYPE datetime",
+            // Projects
+            "DEFINE TABLE IF NOT EXISTS projects SCHEMAFULL",
+            "DEFINE FIELD IF NOT EXISTS name ON projects TYPE string",
+            "DEFINE FIELD IF NOT EXISTS repo_url ON projects TYPE string",
+            "DEFINE FIELD IF NOT EXISTS description ON projects TYPE option<string>",
+            "DEFINE FIELD IF NOT EXISTS created_at ON projects TYPE datetime",
+            "DEFINE FIELD IF NOT EXISTS updated_at ON projects TYPE datetime",
+            // Tasks
             "DEFINE TABLE IF NOT EXISTS tasks SCHEMAFULL",
             "DEFINE FIELD IF NOT EXISTS description ON tasks TYPE string",
             "DEFINE FIELD IF NOT EXISTS repo_url ON tasks TYPE option<string>",
+            "DEFINE FIELD IF NOT EXISTS project_id ON tasks TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS status ON tasks TYPE string",
             "DEFINE FIELD IF NOT EXISTS claimed_by ON tasks TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS result ON tasks TYPE option<string>",
@@ -106,6 +115,87 @@ impl EventStore {
             .context("Backfill max_attempts failed")?;
 
         Ok(())
+    }
+
+    // ── Projects ──────────────────────────────────────────────────────────────
+
+    pub async fn create_project(&self, project: &crate::tasks::Project) -> Result<String> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let name = project.name.replace('\'', "\\'");
+        let repo = project.repo_url.replace('\'', "\\'");
+        let desc_lit = surql_option_str(project.description.as_deref());
+        let q = format!(
+            "CREATE type::thing('projects', '{id}') SET
+                name = '{name}',
+                repo_url = '{repo}',
+                description = {desc_lit},
+                created_at = time::now(),
+                updated_at = time::now()"
+        );
+        self.db
+            .query(&q)
+            .await
+            .context("Failed to create project")?;
+        Ok(id)
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<crate::tasks::Project>> {
+        let mut result = self
+            .db
+            .query(
+                "SELECT meta::id(id) AS id, name, repo_url, description, created_at, updated_at
+                 FROM projects ORDER BY created_at ASC",
+            )
+            .await
+            .context("Failed to list projects")?;
+        let projects: Vec<crate::tasks::Project> =
+            result.take(0).context("Failed to deserialize projects")?;
+        Ok(projects)
+    }
+
+    pub async fn get_project(&self, id: &str) -> Result<Option<crate::tasks::Project>> {
+        let projects = self.list_projects().await?;
+        Ok(projects.into_iter().find(|p| p.id.as_deref() == Some(id)))
+    }
+
+    pub async fn update_project(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        repo_url: Option<&str>,
+        description: Option<Option<&str>>,
+    ) -> Result<()> {
+        let mut sets = vec!["updated_at = time::now()".to_string()];
+        if let Some(n) = name {
+            sets.push(format!("name = '{}'", n.replace('\'', "\\'")));
+        }
+        if let Some(r) = repo_url {
+            sets.push(format!("repo_url = '{}'", r.replace('\'', "\\'")));
+        }
+        if let Some(d) = description {
+            sets.push(format!("description = {}", surql_option_str(d)));
+        }
+        let q = format!(
+            "UPDATE projects SET {} WHERE meta::id(id) = '{id}'",
+            sets.join(", ")
+        );
+        self.db.query(q).await.context("Failed to update project")?;
+        Ok(())
+    }
+
+    pub async fn delete_project(&self, id: &str) -> Result<()> {
+        let q = format!("DELETE type::thing('projects', '{id}')");
+        self.db.query(q).await.context("Failed to delete project")?;
+        Ok(())
+    }
+
+    /// List tasks belonging to a specific project.
+    pub async fn list_project_tasks(&self, project_id: &str) -> Result<Vec<Task>> {
+        let all = self.list_tasks(None).await?;
+        Ok(all
+            .into_iter()
+            .filter(|t| t.project_id.as_deref() == Some(project_id))
+            .collect())
     }
 
     // ── Stats ─────────────────────────────────────────────────────────────────
@@ -248,12 +338,14 @@ impl EventStore {
     pub async fn create_task(&self, task: &Task) -> Result<String> {
         let task_id = uuid::Uuid::new_v4().simple().to_string();
         let repo_lit = surql_option_str(task.repo_url.as_deref());
+        let project_lit = surql_option_str(task.project_id.as_deref());
         let desc_escaped = task.description.replace('\'', "\\'");
         let status = task.status.to_string();
         let q = format!(
             "CREATE type::thing('tasks', '{task_id}') SET
                 description = '{desc_escaped}',
                 repo_url = {repo_lit},
+                project_id = {project_lit},
                 status = '{status}',
                 claimed_by = NONE,
                 result = NONE,
@@ -276,7 +368,7 @@ impl EventStore {
         let mut result = if let Some(s) = status {
             self.db
                 .query(
-                    "SELECT meta::id(id) AS id, description, repo_url, status, claimed_by, result,
+                    "SELECT meta::id(id) AS id, description, repo_url, project_id, status, claimed_by, result,
                             branch_name, pr_url, attempts, max_attempts, created_at, updated_at
                      FROM tasks WHERE status = $status ORDER BY created_at ASC",
                 )
@@ -286,7 +378,7 @@ impl EventStore {
         } else {
             self.db
                 .query(
-                    "SELECT meta::id(id) AS id, description, repo_url, status, claimed_by, result,
+                    "SELECT meta::id(id) AS id, description, repo_url, project_id, status, claimed_by, result,
                             branch_name, pr_url, attempts, max_attempts, created_at, updated_at
                      FROM tasks ORDER BY created_at ASC",
                 )

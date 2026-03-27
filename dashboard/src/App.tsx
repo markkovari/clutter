@@ -8,6 +8,7 @@ import { StatusBadge } from "@/components/ui/badge";
 import { TaskDetail } from "@/components/task-detail";
 import { KnowledgeSearch } from "@/components/knowledge-search";
 import { ResourceMonitorPanel } from "@/components/resource-monitor";
+import { ProjectPanel } from "@/components/project-panel";
 import { useWebSocket } from "@/hooks/use-websocket";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { api } from "@/lib/api";
@@ -16,7 +17,7 @@ import type { Task, PipelineEvent, ConversationTurn, AgentStatusEvent, ResourceM
 
 const MAX_CONV_TURNS = 200;
 
-type MobileView = "tasks" | "agents" | "system" | "knowledge" | "failures";
+type MobileView = "projects" | "tasks" | "agents" | "system" | "failures";
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { refetchInterval: 15_000, retry: 1 } },
@@ -25,7 +26,7 @@ const queryClient = new QueryClient({
 function Dashboard() {
   const isMobile = useIsMobile();
   const qc = useQueryClient();
-  const [mobileView, setMobileView] = useState<MobileView>("tasks");
+  const [mobileView, setMobileView] = useState<MobileView>("projects");
   const [resourceMetrics, setResourceMetrics] = useState<ResourceMetricsEvent | null>(null);
 
   // ── Server state via React Query ────────────────────────────────────────
@@ -408,32 +409,32 @@ function Dashboard() {
       {isMobile ? (
         <>
           <div className="fixed bottom-0 left-0 right-0 flex bg-background border-t z-40">
+            {navTab("Projects", "projects")}
             {navTab("Tasks", "tasks", tasks.length)}
             {navTab("Agents", "agents", agents.length)}
             {navTab("System", "system")}
-            {navTab("Search", "knowledge")}
             {navTab("Fails", "failures", failures.length)}
           </div>
 
+          {mobileView === "projects" && <ProjectPanel onOpenTask={openTask} selectedTaskId={selectedTask?.id ?? null} />}
           {mobileView === "tasks" && taskList}
           {mobileView === "agents" && agentPanel}
           {mobileView === "system" && <ResourceMonitorPanel metrics={resourceMetrics} isMobile={isMobile} />}
-          {mobileView === "knowledge" && <KnowledgeSearch />}
           {mobileView === "failures" && failuresPanel}
         </>
       ) : (
         <>
-          {/* Desktop: two columns */}
-          <div className="grid grid-cols-2 gap-6 mb-8">
+          {/* Desktop: three columns — projects | tasks | agents */}
+          <div className="grid grid-cols-3 gap-6 mb-8">
+            <ProjectPanel onOpenTask={openTask} selectedTaskId={selectedTask?.id ?? null} />
             {taskList}
             {agentPanel}
           </div>
 
-          <div className="mb-8">
+          <div className="grid grid-cols-2 gap-6 mb-8">
             <KnowledgeSearch />
+            {failures.length > 0 ? failuresPanel : <div />}
           </div>
-
-          {failures.length > 0 && <div className="mb-8">{failuresPanel}</div>}
         </>
       )}
 

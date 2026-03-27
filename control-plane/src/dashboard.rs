@@ -79,6 +79,15 @@ pub fn build_router_with_nats(
         .route("/api/events/failures", get(list_failures))
         .route("/api/knowledge", get(list_knowledge).post(create_knowledge))
         .route("/api/knowledge/search", get(search_knowledge))
+        .route("/api/projects", get(list_projects).post(create_project))
+        .route(
+            "/api/projects/:id",
+            get(get_project).put(update_project).delete(delete_project),
+        )
+        .route(
+            "/api/projects/:id/tasks",
+            get(list_project_tasks).post(create_project_task),
+        )
         .route("/api/conversation", post(ingest_conversation))
         .route("/api/agents/:id/kill", post(kill_agent))
         .route("/api/metrics", get(metrics))
@@ -154,6 +163,143 @@ async fn ingest_conversation(
         timestamp: turn.timestamp,
     });
     StatusCode::ACCEPTED
+}
+
+// ── Projects ─────────────────────────────────────────────────────────────────
+
+async fn list_projects(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::tasks::Project>>, (StatusCode, String)> {
+    state
+        .store
+        .list_projects()
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct CreateProjectBody {
+    name: String,
+    repo_url: String,
+    description: Option<String>,
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    Json(body): Json<CreateProjectBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut project = crate::tasks::Project::new(body.name, body.repo_url);
+    project.description = body.description;
+    let id = state
+        .store
+        .create_project(&project)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(serde_json::json!({"id": id})))
+}
+
+async fn get_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::tasks::Project>, (StatusCode, String)> {
+    match state.store.get_project(&id).await {
+        Ok(Some(p)) => Ok(Json(p)),
+        Ok(None) => Err((StatusCode::NOT_FOUND, format!("Project {id} not found"))),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateProjectBody {
+    name: Option<String>,
+    repo_url: Option<String>,
+    description: Option<serde_json::Value>,
+}
+
+async fn update_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateProjectBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let desc: Option<Option<&str>> = match &body.description {
+        None => None,
+        Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::String(s)) => Some(Some(s.as_str())),
+        _ => None,
+    };
+    state
+        .store
+        .update_project(&id, body.name.as_deref(), body.repo_url.as_deref(), desc)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(StatusCode::OK)
+}
+
+async fn delete_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    state
+        .store
+        .delete_project(&id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_project_tasks(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<Json<Vec<Task>>, (StatusCode, String)> {
+    state
+        .store
+        .list_project_tasks(&project_id)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct CreateProjectTaskBody {
+    description: String,
+}
+
+async fn create_project_task(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    Json(body): Json<CreateProjectTaskBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Look up project to get repo_url
+    let project = state
+        .store
+        .get_project(&project_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            format!("Project {project_id} not found"),
+        ))?;
+
+    let task = Task::new(body.description)
+        .with_repo(project.repo_url)
+        .with_project(&project_id);
+
+    let id = state
+        .store
+        .create_task(&task)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    if let Some(ref nurl) = state.nats_url {
+        let nurl = nurl.clone();
+        let id2 = id.clone();
+        tokio::spawn(async move {
+            let _ = crate::nats::publish_task_available(&nurl, &id2).await;
+        });
+    }
+
+    Ok(Json(serde_json::json!({"id": id})))
 }
 
 // ── Tasks ─────────────────────────────────────────────────────────────────────
