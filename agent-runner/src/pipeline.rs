@@ -285,6 +285,10 @@ async fn run_pipeline(
         if !push_result.status.success() {
             let err = String::from_utf8_lossy(&push_result.stderr);
             state.log(&format!("WARNING: push failed -- {err}"));
+            state.add_step("git.push", "failed", Some(err.to_string()), None);
+        } else {
+            state.log(&format!("Pushed branch {}", config.git_branch));
+            state.add_step("git.push", "success", None, None);
         }
     }
     nats.publish_event("git.commit", "success", None).await;
@@ -317,11 +321,20 @@ async fn run_pipeline(
             .await?;
 
         let stdout = String::from_utf8_lossy(&pr_output.stdout);
+        let stderr = String::from_utf8_lossy(&pr_output.stderr);
         if let Some(url) = stdout.lines().find(|l| l.starts_with("https://")) {
             pr_url = url.to_string();
             state.log(&format!("PR: {pr_url}"));
         } else {
-            state.log("PR skipped -- gh pr create returned no URL");
+            let reason = if !stderr.is_empty() {
+                stderr.lines().next().unwrap_or("unknown").to_string()
+            } else if !stdout.is_empty() {
+                stdout.lines().next().unwrap_or("unknown").to_string()
+            } else {
+                "gh returned empty output".to_string()
+            };
+            state.log(&format!("PR creation failed: {reason}"));
+            warn!("gh pr create failed: stdout={stdout}, stderr={stderr}");
         }
     }
 

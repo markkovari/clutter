@@ -56,6 +56,9 @@ impl AgentContainer {
         // Mount kubeconfig so helm/kubectl inside the agent hits the host cluster.
         try_mount(home.join(".kube").join("config"), "/root/.kube/config", "ro");
 
+        // Mount gh CLI auth so the agent can create PRs.
+        try_mount(home.join(".config").join("gh"), "/root/.config/gh", "ro");
+
         // Mount SSH keys so the agent can clone/push via SSH without any token.
         // git is configured (in the Dockerfile) to rewrite https → ssh for github.com.
         //
@@ -110,6 +113,21 @@ impl AgentContainer {
 
         let mut env = vec![format!("REPO_URL={}", repo_url)];
         env.extend(extra_env.iter().cloned());
+
+        // Extract GH_TOKEN from `gh auth token` so gh CLI works inside the container.
+        // macOS stores the token in Keychain, not in config files, so mounting
+        // ~/.config/gh alone is not enough.
+        if !env.iter().any(|e| e.starts_with("GH_TOKEN=")) {
+            if let Ok(output) = std::process::Command::new("gh")
+                .args(["auth", "token"])
+                .output()
+            {
+                let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !token.is_empty() && output.status.success() {
+                    env.push(format!("GH_TOKEN={token}"));
+                }
+            }
+        }
 
         let config = Config {
             image: Some(image.to_string()),
