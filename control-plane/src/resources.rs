@@ -49,6 +49,12 @@ struct MonitorState {
     consecutive_pressure: u32,
 }
 
+impl Default for ResourceMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ResourceMonitor {
     pub fn new() -> Self {
         Self {
