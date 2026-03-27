@@ -95,13 +95,11 @@ impl AgentContainer {
                     .lines()
                     .filter(|line| {
                         let trimmed = line.trim().to_lowercase();
-                        // Strip macOS-only directives
-                        !trimmed.starts_with("usekeychain")
-                            && !trimmed.starts_with("addkeystoagent")
-                            // Strip Include directives (referenced paths won't exist in container)
-                            && !trimmed.starts_with("include")
-                            // Strip comment lines that reference host-specific tooling
-                            && !(trimmed.starts_with('#') && trimmed.contains("orbstack"))
+                        // Strip macOS-only directives and host-specific includes
+                        !(trimmed.starts_with("usekeychain")
+                            || trimmed.starts_with("addkeystoagent")
+                            || trimmed.starts_with("include")
+                            || (trimmed.starts_with('#') && trimmed.contains("orbstack")))
                     })
                     .collect::<Vec<_>>()
                     .join("\n");

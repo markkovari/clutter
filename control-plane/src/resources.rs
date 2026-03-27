@@ -103,9 +103,7 @@ impl ResourceMonitor {
 
     /// Replace system metrics with K8s node-level metrics.
     async fn refresh_k8s_system(&self, client: &kube::Client) {
-        let request = match http::Request::get("/apis/metrics.k8s.io/v1beta1/nodes")
-            .body(vec![])
-        {
+        let request = match http::Request::get("/apis/metrics.k8s.io/v1beta1/nodes").body(vec![]) {
             Ok(r) => r,
             Err(_) => {
                 self.refresh_system().await;
@@ -167,7 +165,8 @@ impl ResourceMonitor {
     /// Collect per-agent metrics from K8s pod metrics.
     async fn collect_k8s_agent_stats(&self, client: &kube::Client) {
         // Query pod metrics across all namespaces with agent label
-        let url = "/apis/metrics.k8s.io/v1beta1/pods?labelSelector=app.kubernetes.io/part-of=clutter";
+        let url =
+            "/apis/metrics.k8s.io/v1beta1/pods?labelSelector=app.kubernetes.io/part-of=clutter";
         let request = match http::Request::get(url).body(vec![]) {
             Ok(r) => r,
             Err(_) => return,
