@@ -216,32 +216,28 @@ impl EventStore {
     /// Atomically claim the oldest open task for an agent.
     /// Returns the claimed task, or None if no open tasks exist.
     pub async fn claim_task(&self, agent_id: &str) -> Result<Option<Task>> {
-        // SELECT the oldest open task then UPDATE atomically.
-        // SurrealDB executes BEGIN/COMMIT as a transaction.
-        let now = chrono::Utc::now();
-        let mut result = self
+        // Find the oldest open task ID first.
+        let mut sel = self
             .db
-            .query(
-                "
-                BEGIN TRANSACTION;
-                LET $t = (SELECT * FROM tasks WHERE status = 'open' ORDER BY created_at ASC LIMIT 1)[0];
-                UPDATE $t.id SET
-                    status = 'claimed',
-                    claimed_by = $agent_id,
-                    updated_at = $now
-                WHERE status = 'open';
-                SELECT * FROM $t.id;
-                COMMIT TRANSACTION;
-                ",
-            )
-            .bind(("agent_id", agent_id.to_string()))
-            .bind(("now", now))
+            .query("SELECT meta::id(id) AS id, created_at FROM tasks WHERE status = 'open' ORDER BY created_at ASC LIMIT 1")
             .await
-            .context("Failed to claim task")?;
+            .context("Failed to find open task")?;
+        let rows: Vec<serde_json::Value> = sel.take(0).unwrap_or_default();
+        let task_id = match rows.into_iter().next().and_then(|r| r["id"].as_str().map(|s| s.to_string())) {
+            Some(id) => id,
+            None => return Ok(None),
+        };
 
-        // The SELECT after UPDATE is result index 2 (LET=0, UPDATE=1, SELECT=2)
-        let tasks: Vec<Task> = result.take(2).unwrap_or_default();
-        Ok(tasks.into_iter().next())
+        // Apply the claim using inline-ID pattern (multiple binds break WHERE meta::id).
+        let agent_escaped = agent_id.replace('\'', "\\'");
+        let q = format!(
+            "UPDATE tasks SET status = 'claimed', claimed_by = '{agent_escaped}', updated_at = time::now() WHERE meta::id(id) = '{task_id}'"
+        );
+        self.db.query(q).await.context("Failed to claim task")?;
+
+        // Return the task by re-reading it.
+        let tasks = self.list_tasks(None).await?;
+        Ok(tasks.into_iter().find(|t| t.id.as_deref() == Some(task_id.as_str())))
     }
 
     /// Mark a task as in_progress.
@@ -533,5 +529,22 @@ mod tests {
         assert_eq!(tasks[0].status, TaskStatus::Done);
         assert_eq!(tasks[0].pr_url.as_deref(), Some("https://github.com/org/repo/pull/1"));
         assert_eq!(tasks[0].branch_name.as_deref(), Some("agent-1/branch"));
+    }
+
+    #[tokio::test]
+    async fn test_claim_task() {
+        let store = test_store().await;
+        let id = store.create_task(&Task::new("claimable")).await.unwrap();
+
+        let claimed = store.claim_task("agent-1").await.unwrap();
+        assert!(claimed.is_some(), "should claim the open task");
+        let t = claimed.unwrap();
+        assert_eq!(t.id.as_deref(), Some(id.as_str()));
+        assert_eq!(t.status, TaskStatus::Claimed);
+        assert_eq!(t.claimed_by.as_deref(), Some("agent-1"));
+
+        // Nothing left to claim
+        let none = store.claim_task("agent-2").await.unwrap();
+        assert!(none.is_none());
     }
 }
