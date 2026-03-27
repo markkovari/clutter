@@ -61,6 +61,15 @@
   .evt-agent_status { color: var(--purple); }
   .evt-conversation { color: var(--text); }
   .evt-other        { color: var(--muted); }
+  /* Expandable events */
+  .log-entry { border-bottom: 1px solid var(--border); }
+  .log-entry:last-child { border-bottom: none; }
+  .log-summary { padding: 5px 14px; display: flex; gap: 10px; align-items: start; cursor: pointer; }
+  .log-summary:hover { background: var(--surface); }
+  .log-chevron { color: var(--muted); flex-shrink: 0; font-size: 10px; width: 12px; transition: transform 0.15s; }
+  .log-entry.open .log-chevron { transform: rotate(90deg); }
+  .log-detail { display: none; padding: 4px 14px 8px 36px; color: var(--muted); font-size: 11px; white-space: pre-wrap; word-break: break-all; max-height: 200px; overflow-y: auto; }
+  .log-entry.open .log-detail { display: block; }
   /* Knowledge */
   .chunk { padding: 8px 14px; border-bottom: 1px solid var(--border); }
   .chunk:last-child { border-bottom: none; }
@@ -239,11 +248,19 @@ async function selectTask(id) {
       el.innerHTML = '<div class="empty">No events for this task</div>';
       return;
     }
-    el.innerHTML = events.map(e => {
-      const err = e.error ? ` -- ${esc(e.error).slice(0, 80)}` : '';
+    el.innerHTML = events.map((e, i) => {
       const ts = e.timestamp ? new Date(e.timestamp).toLocaleTimeString() : '';
       const cls = e.status === 'failed' ? 'evt-task_update' : 'evt-agent_status';
-      return `<div class="log-line"><span class="ts">${ts}</span><span class="evt ${cls}">[${esc(e.agent_id)}] ${esc(e.stage)} ${esc(e.status)}${err}</span></div>`;
+      const preview = e.error ? esc(e.error).split('\n')[0].slice(0, 80) : '';
+      const hasDetail = e.error && e.error.length > 0;
+      return `<div class="log-entry" id="evt-${i}">
+        <div class="log-summary" onclick="${hasDetail ? `document.getElementById('evt-${i}').classList.toggle('open')` : ''}">
+          ${hasDetail ? '<span class="log-chevron">&#9654;</span>' : '<span class="log-chevron">&nbsp;</span>'}
+          <span class="ts">${ts}</span>
+          <span class="evt ${cls}">[${esc(e.agent_id)}] ${esc(e.stage)} ${esc(e.status)}${preview ? ' -- ' + preview : ''}</span>
+        </div>
+        ${hasDetail ? `<div class="log-detail">${esc(e.error)}</div>` : ''}
+      </div>`;
     }).join('');
   } catch {
     document.getElementById('events').innerHTML = '<div class="empty">Failed to load events</div>';

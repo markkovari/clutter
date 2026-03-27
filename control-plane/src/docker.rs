@@ -48,8 +48,10 @@ impl AgentContainer {
             }
         };
 
-        // Mount the host's Claude Code auth so the agent reuses the local session.
-        try_mount(home.join(".claude"), "/root/.claude", "ro");
+        // Mount Claude Code auth — the directory and the root config file.
+        // rw is needed because Claude writes backups and session state.
+        try_mount(home.join(".claude"), "/root/.claude", "rw");
+        try_mount(home.join(".claude.json"), "/root/.claude.json", "rw");
 
         // Mount kubeconfig so helm/kubectl inside the agent hits the host cluster.
         try_mount(home.join(".kube").join("config"), "/root/.kube/config", "ro");
