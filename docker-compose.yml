@@ -20,8 +20,8 @@ services:
 
   control-plane:
     build:
-      context: ./control-plane
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: control-plane/Dockerfile
     ports:
       - "3001:3001"
     environment:
