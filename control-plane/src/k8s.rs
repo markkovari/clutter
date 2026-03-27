@@ -453,6 +453,14 @@ impl AgentJob {
         &self.job_name
     }
 
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
     /// K8s Jobs don't have a single container ID; return the job name as a
     /// logical identifier so callers that log `id()` still work.
     pub fn id(&self) -> &str {

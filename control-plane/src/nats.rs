@@ -17,6 +17,14 @@ struct ConversationMessage {
     timestamp: String,
 }
 
+/// Log lines published by the agent-runner to `agent.{id}.logs`.
+#[derive(Debug, serde::Deserialize)]
+struct LogMessage {
+    agent_id: String,
+    task_id: String,
+    lines: Vec<String>,
+}
+
 /// Subscribe to NATS agent pipeline + conversation events, store pipeline events
 /// in SurrealDB, and fan everything out over the WebSocket broadcaster.
 pub async fn subscribe_store_and_broadcast(
@@ -40,7 +48,12 @@ pub async fn subscribe_store_and_broadcast(
         .await
         .context("Failed to subscribe to agent.*.conversation")?;
 
-    info!("Subscribed to agent.*.pipeline and agent.*.conversation");
+    let mut logs_sub = client
+        .subscribe("agent.*.logs")
+        .await
+        .context("Failed to subscribe to agent.*.logs")?;
+
+    info!("Subscribed to agent.*.pipeline, agent.*.conversation, agent.*.logs");
 
     loop {
         tokio::select! {
@@ -83,6 +96,20 @@ pub async fn subscribe_store_and_broadcast(
                         });
                     }
                     Err(e) => warn!("Bad conversation message: {e} — {payload}"),
+                }
+            }
+
+            Some(msg) = logs_sub.next() => {
+                let payload = String::from_utf8_lossy(&msg.payload);
+                match serde_json::from_str::<LogMessage>(&payload) {
+                    Ok(log_msg) => {
+                        let _ = broadcaster.send(WsEvent::SystemLog {
+                            agent_id: log_msg.agent_id,
+                            task_id: log_msg.task_id,
+                            lines: log_msg.lines,
+                        });
+                    }
+                    Err(e) => warn!("Bad log message: {e} — {payload}"),
                 }
             }
 

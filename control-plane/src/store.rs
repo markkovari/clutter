@@ -350,6 +350,17 @@ impl EventStore {
         Ok(())
     }
 
+    /// Bump updated_at on an in-progress task (heartbeat).
+    /// Keeps the watchdog from requeuing tasks that are still alive.
+    pub async fn heartbeat_task(&self, task_id: &str) -> Result<()> {
+        let q = format!(
+            "UPDATE tasks SET updated_at = time::now() \
+             WHERE meta::id(id) = '{task_id}' AND (status = 'in_progress' OR status = 'claimed')"
+        );
+        self.db.query(q).await.context("Failed to heartbeat task")?;
+        Ok(())
+    }
+
     /// Requeue tasks stuck in `claimed` or `in_progress` for longer than
     /// `timeout_mins` minutes.  Returns the ids that were requeued.
     ///

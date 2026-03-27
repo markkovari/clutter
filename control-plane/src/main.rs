@@ -950,6 +950,8 @@ async fn agent_worker(
 
             match k8s::AgentJob::start(image, effective_repo, &job_name, &env_extra).await {
                 Ok(job) => {
+                    // Log streaming happens via NATS (agent.*.logs) — the agent
+                    // inside the pod publishes its own logs. We just wait for exit.
                     let result = match job.wait_for_exit().await {
                         Ok(0) => Ok(()),
                         Ok(code) => Err(anyhow::anyhow!("Kubernetes Job exited with code {code}")),

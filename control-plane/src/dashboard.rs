@@ -54,6 +54,7 @@ pub fn build_router_with_nats(
         .route("/api/tasks", get(list_tasks).post(create_task))
         .route("/api/tasks/:id", get(get_task).patch(patch_task).put(update_task).delete(delete_task))
         .route("/api/tasks/:id/requeue", post(requeue_task))
+        .route("/api/tasks/:id/heartbeat", post(heartbeat_task))
         .route("/api/tasks/:id/events", get(list_task_events))
         .route("/api/events", get(list_events))
         .route("/api/events/failures", get(list_failures))
@@ -302,6 +303,18 @@ async fn requeue_task(
     }
 
     Ok(StatusCode::OK)
+}
+
+async fn heartbeat_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    state
+        .store
+        .heartbeat_task(&id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ── Events ────────────────────────────────────────────────────────────────────

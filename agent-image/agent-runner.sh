@@ -62,6 +62,8 @@ log() {
     fi
     # Flush log to state file
     update_logs
+    # Stream to NATS for real-time dashboard
+    stream_log_line "$msg"
 }
 
 update_logs() {
@@ -90,6 +92,35 @@ publish_event() {
     nats pub "agent.${AGENT_ID}.pipeline" \
         "{\"agent_id\":\"$AGENT_ID\",\"task_id\":\"$TASK_ID\",\"stage\":\"$stage\",\"status\":\"$status\",\"error\":$error_field,\"timestamp\":\"$now\"}" \
         --server "$NATS_URL" 2>/dev/null || true
+}
+
+# Buffer for NATS log streaming — flush after N lines or on explicit call
+NATS_LOG_BUFFER=""
+NATS_LOG_COUNT=0
+
+stream_logs_flush() {
+    [ -z "$NATS_URL" ] && return 0
+    [ -z "$NATS_LOG_BUFFER" ] && return 0
+    local payload
+    payload=$(printf '{"agent_id":"%s","task_id":"%s","lines":[%s]}' \
+        "$AGENT_ID" "$TASK_ID" "$NATS_LOG_BUFFER")
+    nats pub "agent.${AGENT_ID}.logs" "$payload" --server "$NATS_URL" 2>/dev/null || true
+    NATS_LOG_BUFFER=""
+    NATS_LOG_COUNT=0
+}
+
+stream_log_line() {
+    [ -z "$NATS_URL" ] && return 0
+    local escaped
+    escaped=$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    if [ -z "$NATS_LOG_BUFFER" ]; then
+        NATS_LOG_BUFFER="\"$escaped\""
+    else
+        NATS_LOG_BUFFER="$NATS_LOG_BUFFER,\"$escaped\""
+    fi
+    NATS_LOG_COUNT=$((NATS_LOG_COUNT + 1))
+    # Flush every 5 lines
+    [ "$NATS_LOG_COUNT" -ge 5 ] && stream_logs_flush
 }
 
 stream_conversation() {
@@ -215,6 +246,22 @@ write_state "starting"
 log "Agent $AGENT_ID — task: ${TASK_DESCRIPTION:-<no description>}"
 log "Repo:  ${REPO_URL:-<none>}"
 log "Branch: $GIT_BRANCH"
+
+# ── 0. Heartbeat loop (background) ────────────────────────────────────────────
+# Periodically pings the control plane so the watchdog knows this task is alive.
+HEARTBEAT_PID=""
+if [ -n "$CONTROL_PLANE_URL" ]; then
+    (
+        while true; do
+            sleep 120  # every 2 minutes
+            curl -sf -X POST "$CONTROL_PLANE_URL/api/tasks/$TASK_ID/heartbeat" 2>/dev/null || true
+        done
+    ) &
+    HEARTBEAT_PID=$!
+    # Ensure heartbeat dies when we exit
+    trap 'kill $HEARTBEAT_PID 2>/dev/null || true' EXIT
+    log "Heartbeat started (pid $HEARTBEAT_PID, interval 120s)"
+fi
 
 # ── 1. Clone ──────────────────────────────────────────────────────────────────
 write_state "cloning" "clone"
@@ -507,6 +554,9 @@ if [ -n "$CONTROL_PLANE_URL" ]; then
         2>/dev/null || log "WARNING: failed to write knowledge chunk"
     log "Knowledge chunk written"
 fi
+
+# Flush any remaining buffered log lines to NATS
+stream_logs_flush
 
 # ── 10. Done ──────────────────────────────────────────────────────────────────
 log "Done. PR: ${PR_URL:-none}  Iterations: ${iteration}"
