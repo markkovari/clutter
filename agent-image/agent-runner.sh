@@ -56,9 +56,9 @@ log() {
     local escaped
     escaped=$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g')
     if [ "$LOG_LINES" = "[]" ]; then
-        LOG_LINES="[\"$escaped\"]"
+        LOG_LINES='["'"$escaped"'"]'
     else
-        LOG_LINES="${LOG_LINES%]}",\"$escaped\"]"
+        LOG_LINES="${LOG_LINES%]}"',"'"$escaped"'"]'
     fi
     # Flush log to state file
     update_logs
@@ -143,18 +143,14 @@ stream_conversation() {
 
 write_state() {
     local status="$1" current_step="${2:-null}" iteration="${3:-0}"
-    cat > "$STATE_FILE" <<EOF
-{
-  "status": "$status",
-  "current_step": $([ "$current_step" = "null" ] && echo "null" || echo "\"$current_step\""),
-  "steps": $STEPS_JSON,
-  "logs": $LOG_LINES,
-  "waiting_for": null,
-  "iteration": $iteration,
-  "started_at": "$STARTED_AT",
-  "finished_at": $([ "$status" = "done" ] || [ "$status" = "failed" ] && echo "\"$(date -u +"%Y-%m-%dT%H:%M:%SZ")\"" || echo "null")
-}
-EOF
+    local step_json="null"
+    [ "$current_step" != "null" ] && step_json="\"$current_step\""
+    local finished="null"
+    if [ "$status" = "done" ] || [ "$status" = "failed" ]; then
+        finished="\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\""
+    fi
+    printf '{\n  "status": "%s",\n  "current_step": %s,\n  "steps": %s,\n  "logs": %s,\n  "waiting_for": null,\n  "iteration": %s,\n  "started_at": "%s",\n  "finished_at": %s\n}\n' \
+        "$status" "$step_json" "$STEPS_JSON" "$LOG_LINES" "$iteration" "$STARTED_AT" "$finished" > "$STATE_FILE"
 }
 
 add_step() {
@@ -260,7 +256,7 @@ if [ -n "$CONTROL_PLANE_URL" ]; then
     HEARTBEAT_PID=$!
     # Ensure heartbeat dies when we exit
     trap 'kill $HEARTBEAT_PID 2>/dev/null || true' EXIT
-    log "Heartbeat started (pid $HEARTBEAT_PID, interval 120s)"
+    log "Heartbeat started, pid=$HEARTBEAT_PID, interval=120s"
 fi
 
 # ── 1. Clone ──────────────────────────────────────────────────────────────────
@@ -333,37 +329,39 @@ fi
 K8S_AVAILABLE=$(has_kubectl && echo "yes" || echo "no")
 HELM_AVAILABLE=$(has_helm && echo "yes" || echo "no")
 
-IMPLEMENT_PROMPT=$(cat <<PROMPT
+read -r -d '' IMPLEMENT_PROMPT <<'IMPLEMENT_EOF'
 You are an autonomous software agent.
 
 Your task:
 <task>
-${TASK_DESCRIPTION}
+__TASK_DESCRIPTION__
 </task>
 
 Relevant knowledge from previous tasks:
 <knowledge>
-${knowledge_context}
+__KNOWLEDGE__
 </knowledge>
 
-Repository cloned to: ${REPO_DIR}
-Working branch: ${GIT_BRANCH}
-K8s available: ${K8S_AVAILABLE}
-Helm available: ${HELM_AVAILABLE}
-${K8S_AVAILABLE:+K8s namespace: ${K8S_NAMESPACE}}
-${HELM_AVAILABLE:+Helm chart: ${HELM_CHART}}
-${DETECTED_VALUES:+Helm values: $DETECTED_VALUES}
+Repository cloned to: __REPO_DIR__
+Working branch: __GIT_BRANCH__
+K8s available: __K8S__
+Helm available: __HELM__
 
 Instructions:
 1. Read the existing code and understand what already exists
-2. Implement the task — make real, committed changes
+2. Implement the task -- make real, committed changes
 3. Write tests appropriate for this codebase
 4. If K8s/Helm are available, write tests that will pass as a helm test pod
-5. Do NOT commit — just make the changes on disk
+5. Do NOT commit -- just make the changes on disk
 
 Reply with a brief summary of what you changed.
-PROMPT
-)
+IMPLEMENT_EOF
+IMPLEMENT_PROMPT="${IMPLEMENT_PROMPT//__TASK_DESCRIPTION__/$TASK_DESCRIPTION}"
+IMPLEMENT_PROMPT="${IMPLEMENT_PROMPT//__KNOWLEDGE__/$knowledge_context}"
+IMPLEMENT_PROMPT="${IMPLEMENT_PROMPT//__REPO_DIR__/$REPO_DIR}"
+IMPLEMENT_PROMPT="${IMPLEMENT_PROMPT//__GIT_BRANCH__/$GIT_BRANCH}"
+IMPLEMENT_PROMPT="${IMPLEMENT_PROMPT//__K8S__/$K8S_AVAILABLE}"
+IMPLEMENT_PROMPT="${IMPLEMENT_PROMPT//__HELM__/$HELM_AVAILABLE}"
 
 impl_response=$(claude_run "$IMPLEMENT_PROMPT")
 add_step "claude.implement" "success" "" "$(($(date +%s) - t0))"
@@ -443,22 +441,26 @@ if has_helm && has_kubectl; then
         log "Tests FAILED — asking claude to fix"
         write_state "running" "claude.fix" "$iteration"
 
-        FIX_PROMPT=$(cat <<PROMPT
-Fix failing helm tests. Task: ${TASK_DESCRIPTION}
+        read -r -d '' FIX_PROMPT <<'FIX_EOF'
+Fix failing helm tests. Task: __TASK__
 
-helm test output (iteration ${iteration}):
-${test_out}
+helm test output, iteration __ITER__:
+__TEST_OUT__
 
 Pod logs:
-${pod_logs}
+__POD_LOGS__
 
-Repository: ${REPO_DIR}
-Service URL inside cluster: http://app.${K8S_NAMESPACE}.svc.cluster.local
-Iteration ${iteration} of ${MAX_RETRIES}.
+Repository: __REPO__
+Iteration __ITER__ of __MAX__.
 
-Diagnose and fix — minimal change to pass. Summarize what you changed.
-PROMPT
-)
+Diagnose and fix -- minimal change to pass. Summarize what you changed.
+FIX_EOF
+        FIX_PROMPT="${FIX_PROMPT//__TASK__/$TASK_DESCRIPTION}"
+        FIX_PROMPT="${FIX_PROMPT//__ITER__/$iteration}"
+        FIX_PROMPT="${FIX_PROMPT//__TEST_OUT__/$test_out}"
+        FIX_PROMPT="${FIX_PROMPT//__POD_LOGS__/$pod_logs}"
+        FIX_PROMPT="${FIX_PROMPT//__REPO__/$REPO_DIR}"
+        FIX_PROMPT="${FIX_PROMPT//__MAX__/$MAX_RETRIES}"
         fix_response=$(claude_run "$FIX_PROMPT")
         add_step "claude.fix.${iteration}" "success"
         log "Fix: $(echo "$fix_response" | head -2)"
@@ -494,14 +496,15 @@ if git diff --cached --quiet; then
     log "Nothing to commit"
     add_step "git.commit" "skipped"
 else
-    git commit -m "agent(${AGENT_ID}): ${TASK_DESCRIPTION:0:72}
+    COMMIT_MSG="agent/${AGENT_ID}: ${TASK_DESCRIPTION:0:72}
 
 Task-ID: ${TASK_ID}
 Iterations: ${iteration}
 Co-authored-by: Clutter Agent <agent@clutter.local>"
+    git commit -m "$COMMIT_MSG"
 
     git push origin "$GIT_BRANCH" --force-with-lease 2>&1 \
-        || log "WARNING: push failed (check gh auth)"
+        || log "WARNING: push failed -- check gh auth"
     add_step "git.commit" "success"
 fi
 publish_event "git.commit" "success"
@@ -513,8 +516,7 @@ log "Creating PR..."
 
 PR_URL=""
 if command -v gh &>/dev/null; then
-    PR_BODY=$(cat <<PRBODY
-## Summary
+    PR_BODY="## Summary
 
 ${TASK_DESCRIPTION}
 
@@ -522,15 +524,13 @@ ${TASK_DESCRIPTION}
 **Task ID:** ${TASK_ID}
 **Iterations:** ${iteration}
 
-*Created automatically by [Clutter](https://github.com/markkovari/clutter)*
-PRBODY
-)
+*Created automatically by Clutter*"
     PR_URL=$(gh pr create \
         --head "$GIT_BRANCH" \
         --base "main" \
-        --title "agent(${AGENT_ID}): ${TASK_DESCRIPTION:0:72}" \
+        --title "agent[${AGENT_ID}]: ${TASK_DESCRIPTION:0:72}" \
         --body "$PR_BODY" 2>&1 | grep "https://" || echo "")
-    [ -n "$PR_URL" ] && log "PR: $PR_URL" || log "PR skipped (gh pr create returned no URL)"
+    [ -n "$PR_URL" ] && log "PR: $PR_URL" || log "PR skipped -- gh pr create returned no URL"
 fi
 
 add_step "gh.pr" "$([ -n "$PR_URL" ] && echo success || echo skipped)"
