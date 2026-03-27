@@ -61,6 +61,7 @@ pub fn build_router_with_nats(
         .route("/api/knowledge", get(list_knowledge).post(create_knowledge))
         .route("/api/knowledge/search", get(search_knowledge))
         .route("/api/conversation", post(ingest_conversation))
+        .route("/api/stats", get(stats))
         .route("/api/health", get(health))
         .nest_service("/", ServeDir::new(serve_dir))
         .layer(CorsLayer::permissive())
@@ -422,6 +423,17 @@ async fn search_knowledge(
     state
         .store
         .search_knowledge(&q.q, q.limit.unwrap_or(5))
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn stats(
+    State(state): State<AppState>,
+) -> Result<Json<crate::store::Stats>, (StatusCode, String)> {
+    state
+        .store
+        .get_stats()
         .await
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))

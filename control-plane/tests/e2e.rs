@@ -1108,3 +1108,69 @@ async fn scenario_heartbeat_http_returns_204() {
         "heartbeat should return 204 No Content"
     );
 }
+
+// ── Scenario 24: Stats endpoint ─────────────────────────────────────────────
+//
+// Feature: Dashboard stats
+//   Scenario: Stats reflect task counts
+//     Given  a running control plane server
+//     And    two tasks created (one completed)
+//     When   I GET /api/stats
+//     Then   the response has tasks_total=2, tasks_open=1, tasks_done=1
+
+#[tokio::test]
+async fn scenario_stats_reflect_task_counts() {
+    let (base, _, _dir) = start_server().await;
+    let client = reqwest::Client::new();
+
+    // Create two tasks
+    post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({"description": "task A"}),
+    )
+    .await;
+    let (_, body) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({"description": "task B"}),
+    )
+    .await;
+    let id_b = body["id"].as_str().unwrap().to_string();
+
+    // Complete task B via PATCH
+    client
+        .patch(&format!("{base}/api/tasks/{id_b}"))
+        .json(&serde_json::json!({"branch_name": "agent/b"}))
+        .send()
+        .await
+        .unwrap();
+
+    // Fetch stats
+    let (status, stats) = get_json(&format!("{base}/api/stats")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stats["tasks_total"], 2);
+    assert_eq!(stats["tasks_open"], 1);
+    assert_eq!(stats["tasks_done"], 1);
+    assert_eq!(stats["tasks_failed"], 0);
+}
+
+// ── Scenario 25: Task retry on failure ──────────────────────────────────────
+//
+// Feature: Task retry
+//   Scenario: Task tracks attempt count after claim
+//     Given  a task with max_attempts=3
+//     When   it is claimed by an agent
+//     Then   the task's attempts field is 1
+
+#[tokio::test]
+async fn scenario_task_tracks_attempts() {
+    let (store, _dir) = EventStore::connect_temp().await.unwrap();
+
+    let mut task = clutter_control_plane::tasks::Task::new("retry test");
+    task.max_attempts = 3;
+    let id = store.create_task(&task).await.unwrap();
+
+    // Claim increments attempts
+    let claimed = store.claim_task("agent-r").await.unwrap().unwrap();
+    assert_eq!(claimed.attempts, 1, "first claim should set attempts=1");
+    assert_eq!(claimed.max_attempts, 3);
+}

@@ -18,8 +18,18 @@ pub struct Task {
     pub branch_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
+    /// How many times this task has been attempted (incremented on each claim).
+    #[serde(default)]
+    pub attempts: u32,
+    /// Maximum retry attempts before the task stays failed (0 = no retries).
+    #[serde(default = "default_max_attempts")]
+    pub max_attempts: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+fn default_max_attempts() -> u32 {
+    3
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -56,6 +66,8 @@ impl Task {
             result: None,
             branch_name: None,
             pr_url: None,
+            attempts: 0,
+            max_attempts: 3,
             created_at: now,
             updated_at: now,
         }

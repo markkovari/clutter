@@ -77,6 +77,8 @@ impl EventStore {
             "DEFINE FIELD IF NOT EXISTS result ON tasks TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS branch_name ON tasks TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS pr_url ON tasks TYPE option<string>",
+            "DEFINE FIELD IF NOT EXISTS attempts ON tasks TYPE int",
+            "DEFINE FIELD IF NOT EXISTS max_attempts ON tasks TYPE int",
             "DEFINE FIELD IF NOT EXISTS created_at ON tasks TYPE datetime",
             "DEFINE FIELD IF NOT EXISTS updated_at ON tasks TYPE datetime",
             "DEFINE TABLE IF NOT EXISTS knowledge SCHEMAFULL",
@@ -93,6 +95,42 @@ impl EventStore {
                 .with_context(|| format!("Schema init failed: {stmt}"))?;
         }
         Ok(())
+    }
+
+    // ── Stats ─────────────────────────────────────────────────────────────────
+
+    /// Aggregate stats across tasks, events, and knowledge.
+    pub async fn get_stats(&self) -> Result<Stats> {
+        let tasks = self.list_tasks(None).await?;
+        let mut open = 0u32;
+        let mut claimed = 0u32;
+        let mut in_progress = 0u32;
+        let mut done = 0u32;
+        let mut failed = 0u32;
+        for t in &tasks {
+            match t.status {
+                TaskStatus::Open => open += 1,
+                TaskStatus::Claimed => claimed += 1,
+                TaskStatus::InProgress => in_progress += 1,
+                TaskStatus::Done => done += 1,
+                TaskStatus::Failed => failed += 1,
+            }
+        }
+        let events_total = self.get_all_events(usize::MAX).await.map(|e| e.len() as u32).unwrap_or(0);
+        let failures_24h = self.get_recent_failures(24).await.map(|e| e.len() as u32).unwrap_or(0);
+        let knowledge_total = self.list_knowledge(None, usize::MAX).await.map(|k| k.len() as u32).unwrap_or(0);
+
+        Ok(Stats {
+            tasks_total: tasks.len() as u32,
+            tasks_open: open,
+            tasks_claimed: claimed,
+            tasks_in_progress: in_progress,
+            tasks_done: done,
+            tasks_failed: failed,
+            events_total,
+            failures_24h,
+            knowledge_total,
+        })
     }
 
     // ── Events ────────────────────────────────────────────────────────────────
@@ -196,8 +234,11 @@ impl EventStore {
                 result = NONE,
                 branch_name = NONE,
                 pr_url = NONE,
+                attempts = 0,
+                max_attempts = {max_attempts},
                 created_at = time::now(),
-                updated_at = time::now()"
+                updated_at = time::now()",
+            max_attempts = task.max_attempts,
         );
         self.db.query(&q).await.context("Failed to create task")?;
         Ok(task_id)
@@ -211,7 +252,7 @@ impl EventStore {
             self.db
                 .query(
                     "SELECT meta::id(id) AS id, description, repo_url, status, claimed_by, result,
-                            branch_name, pr_url, created_at, updated_at
+                            branch_name, pr_url, attempts, max_attempts, created_at, updated_at
                      FROM tasks WHERE status = $status ORDER BY created_at ASC",
                 )
                 .bind(("status", s.to_string()))
@@ -221,7 +262,7 @@ impl EventStore {
             self.db
                 .query(
                     "SELECT meta::id(id) AS id, description, repo_url, status, claimed_by, result,
-                            branch_name, pr_url, created_at, updated_at
+                            branch_name, pr_url, attempts, max_attempts, created_at, updated_at
                      FROM tasks ORDER BY created_at ASC",
                 )
                 .await
@@ -253,7 +294,8 @@ impl EventStore {
         let agent_escaped = agent_id.replace('\'', "\\'");
         let q = format!(
             "UPDATE type::thing('tasks', '{task_id}') \
-             SET status = 'claimed', claimed_by = '{agent_escaped}', updated_at = time::now() \
+             SET status = 'claimed', claimed_by = '{agent_escaped}', \
+                 attempts = attempts + 1, updated_at = time::now() \
              WHERE status = 'open'"
         );
         self.db.query(q).await.context("Failed to update task claim")?;
@@ -474,6 +516,19 @@ pub struct KnowledgeChunk {
     pub source: String,
     pub tags: Vec<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Stats {
+    pub tasks_total: u32,
+    pub tasks_open: u32,
+    pub tasks_claimed: u32,
+    pub tasks_in_progress: u32,
+    pub tasks_done: u32,
+    pub tasks_failed: u32,
+    pub events_total: u32,
+    pub failures_24h: u32,
+    pub knowledge_total: u32,
 }
 
 use serde::{Deserialize, Serialize};

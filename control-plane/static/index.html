@@ -23,6 +23,9 @@
   header h1 { font-size: 16px; font-weight: 600; letter-spacing: 0.05em; }
   #conn { width: 8px; height: 8px; border-radius: 50%; background: var(--red); flex-shrink: 0; }
   #conn.live { background: var(--green); }
+  #stats-bar { display: flex; gap: 14px; margin-left: auto; font-size: 11px; color: var(--muted); }
+  #stats-bar .stat { display: flex; align-items: center; gap: 4px; }
+  #stats-bar .stat-val { color: var(--text); font-weight: 600; }
   main { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: auto 1fr; gap: 1px; background: var(--border); height: calc(100vh - 45px); }
   section { background: var(--bg); overflow: hidden; display: flex; flex-direction: column; }
   section h2 { padding: 10px 14px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); border-bottom: 1px solid var(--border); flex-shrink: 0; }
@@ -80,6 +83,14 @@
   <div id="conn"></div>
   <h1>Clutter</h1>
   <span id="conn-label" style="color:var(--muted);font-size:11px;">connecting…</span>
+  <div id="stats-bar">
+    <div class="stat">open <span class="stat-val" id="s-open">-</span></div>
+    <div class="stat">active <span class="stat-val" id="s-active">-</span></div>
+    <div class="stat">done <span class="stat-val" id="s-done">-</span></div>
+    <div class="stat">failed <span class="stat-val" id="s-failed">-</span></div>
+    <div class="stat">events <span class="stat-val" id="s-events">-</span></div>
+    <div class="stat">knowledge <span class="stat-val" id="s-knowledge">-</span></div>
+  </div>
 </header>
 <main>
   <section style="grid-row: 1 / 3;">
@@ -109,6 +120,19 @@ let agents = {};
 let eventLog = [];
 
 // ── REST helpers ───────────────────────────────────────────────────────────────
+async function fetchStats() {
+  try {
+    const res = await fetch(`${BASE}/api/stats`);
+    const s = await res.json();
+    document.getElementById('s-open').textContent = s.tasks_open;
+    document.getElementById('s-active').textContent = s.tasks_claimed + s.tasks_in_progress;
+    document.getElementById('s-done').textContent = s.tasks_done;
+    document.getElementById('s-failed').textContent = s.tasks_failed;
+    document.getElementById('s-events').textContent = s.events_total;
+    document.getElementById('s-knowledge').textContent = s.knowledge_total;
+  } catch {}
+}
+
 async function fetchTasks() {
   const res = await fetch(`${BASE}/api/tasks`);
   const list = await res.json();
@@ -234,9 +258,11 @@ function handleEvent(ev) {
 
 // ── Init ───────────────────────────────────────────────────────────────────────
 fetchTasks();
+fetchStats();
 connect();
-// Refresh tasks every 30s in case we missed a WS event
+// Refresh every 30s in case we missed a WS event
 setInterval(fetchTasks, 30000);
+setInterval(fetchStats, 30000);
 </script>
 </body>
 </html>

@@ -1052,14 +1052,31 @@ async fn agent_worker(
             }
             Err(e) => {
                 error!(agent = %agent_id, task = %task_id, "Task failed: {e}");
-                let _ = store.fail_task(&task_id, &e.to_string()).await;
 
-                let _ = broadcaster.send(crate::broadcast::WsEvent::TaskUpdate {
-                    task_id: task_id.clone(),
-                    status: "failed".to_string(),
-                    pr_url: None,
-                    branch_name: Some(branch.clone()),
-                });
+                // Auto-retry: if we haven't exhausted max_attempts, requeue
+                let can_retry = task.attempts < task.max_attempts;
+                if can_retry {
+                    warn!(
+                        agent = %agent_id, task = %task_id,
+                        attempt = task.attempts, max = task.max_attempts,
+                        "Requeuing task for retry"
+                    );
+                    let _ = store.requeue_task(&task_id).await;
+                    let _ = broadcaster.send(crate::broadcast::WsEvent::TaskUpdate {
+                        task_id: task_id.clone(),
+                        status: "open".to_string(),
+                        pr_url: None,
+                        branch_name: Some(branch.clone()),
+                    });
+                } else {
+                    let _ = store.fail_task(&task_id, &e.to_string()).await;
+                    let _ = broadcaster.send(crate::broadcast::WsEvent::TaskUpdate {
+                        task_id: task_id.clone(),
+                        status: "failed".to_string(),
+                        pr_url: None,
+                        branch_name: Some(branch.clone()),
+                    });
+                }
 
                 let _ = broadcaster.send(crate::broadcast::WsEvent::AgentStatus {
                     agent_id: agent_id.to_string(),
@@ -1070,8 +1087,8 @@ async fn agent_worker(
 
                 // Store failure in knowledge layer so other agents can learn
                 let knowledge_content = format!(
-                    "Task '{}' FAILED on agent {}. Error: {}",
-                    task.description, agent_id, e
+                    "Task '{}' FAILED on agent {} (attempt {}/{}). Error: {}",
+                    task.description, agent_id, task.attempts, task.max_attempts, e
                 );
                 let _ = store
                     .store_knowledge(&knowledge_content, &task_id, &["task", "failure"])
