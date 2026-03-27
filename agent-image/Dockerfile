@@ -75,15 +75,22 @@ RUN ARCH=$(dpkg --print-architecture) \
 # Claude CLI
 RUN npm install -g @anthropic-ai/claude-code
 
-# Git config
+# Create a non-root user so --dangerously-skip-permissions works in Claude.
+RUN groupadd -g 999 docker 2>/dev/null || true \
+    && useradd -m -s /bin/bash -G docker agent \
+    && mkdir -p /workspace /charts /home/agent/.ssh /home/agent/.claude \
+    && chown -R agent:agent /workspace /charts /home/agent
+
+# Git config (set for both root and agent user)
 RUN git config --global user.email "agent@clutter.local" \
     && git config --global user.name "Clutter Agent" \
     && git config --global url."git@github.com:".insteadOf "https://github.com/" \
-    && git config --global core.sshCommand "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+    && git config --global core.sshCommand "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" \
+    && cp /root/.gitconfig /home/agent/.gitconfig \
+    && chown agent:agent /home/agent/.gitconfig
 
 RUN gh config set git_protocol ssh --host github.com 2>/dev/null || true
 
-RUN mkdir -p /workspace /charts
 WORKDIR /workspace
 
 # Copy the Rust binary
@@ -93,4 +100,5 @@ COPY --from=builder /build/target/release/agent-runner /usr/local/bin/agent-runn
 COPY agent-image/agent-runner.sh /usr/local/bin/agent-runner-sh
 RUN chmod +x /usr/local/bin/agent-runner-sh
 
+USER agent
 ENTRYPOINT ["agent-runner"]

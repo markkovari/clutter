@@ -50,44 +50,44 @@ impl AgentContainer {
 
         // Mount Claude Code auth — the directory and the root config file.
         // rw is needed because Claude writes backups and session state.
-        try_mount(home.join(".claude"), "/root/.claude", "rw");
-        try_mount(home.join(".claude.json"), "/root/.claude.json", "rw");
+        try_mount(home.join(".claude"), "/home/agent/.claude", "rw");
+        try_mount(home.join(".claude.json"), "/home/agent/.claude.json", "rw");
 
         // Mount kubeconfig so helm/kubectl inside the agent hits the host cluster.
-        try_mount(home.join(".kube").join("config"), "/root/.kube/config", "ro");
+        try_mount(home.join(".kube").join("config"), "/home/agent/.kube/config", "ro");
 
         // Mount gh CLI auth so the agent can create PRs.
-        try_mount(home.join(".config").join("gh"), "/root/.config/gh", "ro");
+        try_mount(home.join(".config").join("gh"), "/home/agent/.config/gh", "ro");
 
         // Mount SSH keys so the agent can clone/push via SSH without any token.
         // git is configured (in the Dockerfile) to rewrite https → ssh for github.com.
         //
         // The host SSH config uses absolute paths like /Users/<user>/.ssh/<key>
-        // which won't resolve inside the container (mounted at /root/.ssh).
+        // which won't resolve inside the container (mounted at /home/agent/.ssh).
         // We mount the directory and generate a container-adapted SSH config.
         let ssh_dir = home.join(".ssh");
         if ssh_dir.exists() {
-            binds.push(format!("{}:/root/.ssh-host:ro", ssh_dir.to_string_lossy()));
+            binds.push(format!("{}:/home/agent/.ssh-host:ro", ssh_dir.to_string_lossy()));
 
             // Generate a container SSH config that rewrites key paths
             let ssh_config_path = std::env::temp_dir().join(format!("clutter-ssh-{name}"));
             if let Ok(host_config) = std::fs::read_to_string(ssh_dir.join("config")) {
                 let home_str = home.to_string_lossy();
-                let container_config = host_config.replace(&*home_str, "/root");
+                let container_config = host_config.replace(&*home_str, "/home/agent");
                 // Also fix paths that reference .ssh directly
-                let container_config = container_config.replace("/root/.ssh", "/root/.ssh-host");
+                let container_config = container_config.replace("/home/agent/.ssh", "/home/agent/.ssh-host");
                 let _ = std::fs::write(&ssh_config_path, container_config);
-                binds.push(format!("{}:/root/.ssh/config:ro", ssh_config_path.to_string_lossy()));
+                binds.push(format!("{}:/home/agent/.ssh/config:ro", ssh_config_path.to_string_lossy()));
             }
 
             // Mount known_hosts if it exists
             let known_hosts = ssh_dir.join("known_hosts");
             if known_hosts.exists() {
-                binds.push(format!("{}:/root/.ssh/known_hosts:ro", known_hosts.to_string_lossy()));
+                binds.push(format!("{}:/home/agent/.ssh/known_hosts:ro", known_hosts.to_string_lossy()));
             }
 
             // Mount all key files individually (they're in the -host dir, config points there)
-            // The generated config references /root/.ssh-host/<keyname>
+            // The generated config references /home/agent/.ssh-host/<keyname>
         }
 
         // Mount Docker socket so the agent can build images for the cluster.
@@ -97,8 +97,8 @@ impl AgentContainer {
         // Parallel agents share downloaded crates/packages so only the first agent
         // pays the download cost.
         for (volume, container_path) in [
-            ("clutter_cargo-cache", "/root/.cargo/registry"),
-            ("clutter_npm-cache", "/root/.npm"),
+            ("clutter_cargo-cache", "/home/agent/.cargo/registry"),
+            ("clutter_npm-cache", "/home/agent/.npm"),
         ] {
             // Only mount if the volume exists (avoids failures when running without compose).
             let exists = std::process::Command::new("docker")
