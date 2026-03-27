@@ -39,12 +39,19 @@ interface AgentStatusEvent {
   current_step: string | null;
 }
 
+interface SystemLogEvent {
+  agent_id: string;
+  task_id: string;
+  lines: string[];
+}
+
 // Union of all WsEvent variants (tag discriminated)
 type WsEvent =
   | ({ type: "conversation_turn" } & ConversationTurn)
   | ({ type: "pipeline_event" } & PipelineEvent)
   | ({ type: "task_update" } & { task_id: string; status: string; pr_url: string | null; branch_name: string | null })
-  | ({ type: "agent_status" } & AgentStatusEvent);
+  | ({ type: "agent_status" } & AgentStatusEvent)
+  | ({ type: "system_log" } & SystemLogEvent);
 
 // ── Styles ────────────────────────────────────────────────────────────────────
 
@@ -204,12 +211,13 @@ interface TaskDetailProps {
   task: Task;
   events: PipelineEvent[];
   convTurns: ConversationTurn[];
+  logs: string[];
   onClose: () => void;
   onUpdated: () => void;
   onDeleted: () => void;
 }
 
-function TaskDetail({ task, events, convTurns, onClose, onUpdated, onDeleted }: TaskDetailProps) {
+function TaskDetail({ task, events, convTurns, logs, onClose, onUpdated, onDeleted }: TaskDetailProps) {
   const convEndRef = useRef<HTMLDivElement | null>(null);
   const [editing, setEditing] = useState(false);
   const [editDesc, setEditDesc] = useState(task.description);
@@ -374,6 +382,33 @@ function TaskDetail({ task, events, convTurns, onClose, onUpdated, onDeleted }: 
         </div>
       </div>
 
+      {/* System logs */}
+      {logs.length > 0 && (
+        <div style={{ padding: "12px 20px", borderBottom: "1px solid #21262d" }}>
+          <div style={s.sectionTitle}>System Logs ({logs.length} lines)</div>
+          <div style={{
+            background: "#010409",
+            border: "1px solid #21262d",
+            borderRadius: "6px",
+            padding: "10px 12px",
+            maxHeight: "180px",
+            overflowY: "auto",
+            fontFamily: "monospace",
+            fontSize: "11px",
+            color: "#58a6ff",
+            display: "flex",
+            flexDirection: "column",
+            gap: "1px",
+          }}>
+            {logs.map((line, i) => (
+              <div key={i} style={{ whiteSpace: "pre-wrap", wordBreak: "break-all", color: line.includes("FATAL") || line.includes("ERROR") ? "#f85149" : line.includes("WARN") ? "#d29922" : "#58a6ff" }}>
+                {line}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Pipeline events */}
       <div style={{ padding: "16px 20px", borderBottom: "1px solid #21262d" }}>
         <div style={s.sectionTitle}>Pipeline Events ({events.length})</div>
@@ -456,6 +491,7 @@ export default function App() {
   // Conversation log: keyed by task_id (for the detail panel) and agent_id (for agent panel)
   const [convByTask, setConvByTask] = useState<Map<string, ConversationTurn[]>>(new Map());
   const [convByAgent, setConvByAgent] = useState<Map<string, ConversationTurn[]>>(new Map());
+  const [logsByTask, setLogsByTask] = useState<Map<string, string[]>>(new Map());
   const [agentStatuses, setAgentStatuses] = useState<Map<string, AgentStatusEvent>>(new Map());
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
@@ -531,12 +567,20 @@ export default function App() {
         if (event.status === "failed") {
           setFailures((prev) => [event, ...prev].slice(0, 50));
         }
-        // Append to task detail if it's the selected task
         setSelectedTask((prev) => {
           if (prev?.id === event.task_id || prev?.claimed_by === event.agent_id) {
             setTaskEvents((evts) => [...evts, event]);
           }
           return prev;
+        });
+        break;
+      }
+      case "system_log": {
+        setLogsByTask((prev) => {
+          const next = new Map(prev);
+          const existing = next.get(event.task_id) ?? [];
+          next.set(event.task_id, [...existing, ...event.lines].slice(-500));
+          return next;
         });
         break;
       }
@@ -608,6 +652,7 @@ export default function App() {
 
   const activeConvAgent = selectedAgent ? (convByAgent.get(selectedAgent) ?? []) : [];
   const taskConvTurns = selectedTask?.id ? (convByTask.get(selectedTask.id) ?? []) : [];
+  const taskLogs = selectedTask?.id ? (logsByTask.get(selectedTask.id) ?? []) : [];
 
   return (
     <div style={s.app}>
@@ -860,6 +905,7 @@ export default function App() {
           task={selectedTask}
           events={taskEvents}
           convTurns={taskConvTurns}
+          logs={taskLogs}
           onClose={() => { setSelectedTask(null); setTaskEvents([]); }}
           onUpdated={() => {
             fetchAll();

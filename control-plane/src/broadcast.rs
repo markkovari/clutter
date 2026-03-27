@@ -32,6 +32,12 @@ pub enum WsEvent {
         iteration: u32,
         current_step: Option<String>,
     },
+    SystemLog {
+        agent_id: String,
+        task_id: String,
+        /// New log lines since last poll
+        lines: Vec<String>,
+    },
 }
 
 pub type Broadcaster = broadcast::Sender<WsEvent>;

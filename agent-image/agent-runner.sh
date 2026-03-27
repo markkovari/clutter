@@ -1,32 +1,26 @@
 #!/usr/bin/env bash
-# Clutter agent runner — K8s / Helm + Playwright loop
+# Clutter agent runner — clone → claude implement → K8s/Helm test loop → PR
 #
-# Flow:
-#   clone → claude implements task + tests →
-#   helm upgrade --install → helm test (runs Playwright/unit tests inside cluster) →
-#   (claude fixes → redeploy → retest)* →
-#   commit → push → gh pr create → report PR to control plane
+# Auth (all via host mounts, no secrets baked in):
+#   ~/.claude        — Claude Code session
+#   ~/.config/gh     — GitHub CLI session (gh auth git-credential)
+#   ~/.kube/config   — K8s cluster (optional)
 #
 # Required env:
 #   REPO_URL            — git repo to clone
 #   TASK_DESCRIPTION    — what the agent should do
 #
-# Auth:
-#   ~/.claude           — mounted read-only from host (no ANTHROPIC_API_KEY needed)
-#   ~/.kube/config      — mounted read-only from host (OrbStack / any cluster)
-#
 # Optional env:
 #   AGENT_ID            — default: agent-1
 #   TASK_ID             — default: task-<epoch>
 #   NATS_URL            — for event streaming
-#   GIT_BRANCH          — branch name (default: agent-{id}/{slug})
+#   GIT_BRANCH          — branch name override
 #   MAX_RETRIES         — max fix iterations (default: 5)
-#   CONTROL_PLANE_URL   — for streaming conversation back
-#   GIT_TOKEN           — GitHub token for push + PR
-#   HELM_CHART          — chart path/name (default: /charts/clutter-app)
-#   HELM_VALUES         — values file override inside repo (optional)
-#   K8S_NAMESPACE       — override namespace (default: clutter-agent-{AGENT_ID})
-#   IMAGE_REGISTRY      — image registry prefix (default: registry.local)
+#   CONTROL_PLANE_URL   — stream conversation + logs back
+#   HELM_CHART          — chart path (default: /charts/clutter-app)
+#   HELM_VALUES         — values file inside repo (optional)
+#   K8S_NAMESPACE       — override namespace
+#   IMAGE_REGISTRY      — image registry prefix (default: registry.internal)
 
 set -euo pipefail
 
@@ -34,27 +28,58 @@ WORKSPACE="/workspace"
 REPO_DIR="$WORKSPACE/repo"
 STATE_FILE="$WORKSPACE/state.json"
 CONV_LOG="$WORKSPACE/conversation.jsonl"
+LOG_FILE="$WORKSPACE/agent.log"
 
 AGENT_ID="${AGENT_ID:-agent-1}"
 TASK_ID="${TASK_ID:-task-$(date +%s)}"
 NATS_URL="${NATS_URL:-}"
 MAX_RETRIES="${MAX_RETRIES:-5}"
 CONTROL_PLANE_URL="${CONTROL_PLANE_URL:-}"
-GIT_TOKEN="${GIT_TOKEN:-}"
 HELM_CHART="${HELM_CHART:-/charts/clutter-app}"
 HELM_VALUES="${HELM_VALUES:-}"
 K8S_NAMESPACE="${K8S_NAMESPACE:-clutter-agent-${AGENT_ID}}"
-IMAGE_REGISTRY="${IMAGE_REGISTRY:-registry.internal}"   # OrbStack local registry
+IMAGE_REGISTRY="${IMAGE_REGISTRY:-registry.internal}"
 
 SLUG=$(echo "${TASK_DESCRIPTION:-task}" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | cut -c1-40 | sed 's/-$//')
 GIT_BRANCH="${GIT_BRANCH:-${AGENT_ID}/${SLUG}}"
 
 STARTED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 STEPS_JSON="[]"
+LOG_LINES="[]"
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-log() { echo "[$(date -u +%H:%M:%S)] $*"; }
+log() {
+    local msg="[$(date -u +%H:%M:%S)] $*"
+    echo "$msg" | tee -a "$LOG_FILE"
+    # Append to LOG_LINES JSON array (keep last 200 lines)
+    local escaped
+    escaped=$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    if [ "$LOG_LINES" = "[]" ]; then
+        LOG_LINES="[\"$escaped\"]"
+    else
+        LOG_LINES="${LOG_LINES%]}",\"$escaped\"]"
+    fi
+    # Flush log to state file
+    update_logs
+}
+
+update_logs() {
+    [ -f "$STATE_FILE" ] || return 0
+    # Replace the logs field in state.json using python3 (always available)
+    python3 - "$STATE_FILE" "$LOG_LINES" <<'PYEOF'
+import sys, json
+path, logs_raw = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as f:
+        state = json.load(f)
+    state["logs"] = json.loads(logs_raw)
+    with open(path, "w") as f:
+        json.dump(state, f)
+except Exception:
+    pass
+PYEOF
+}
 
 publish_event() {
     local stage="$1" status="$2" error="${3:-}"
@@ -92,6 +117,7 @@ write_state() {
   "status": "$status",
   "current_step": $([ "$current_step" = "null" ] && echo "null" || echo "\"$current_step\""),
   "steps": $STEPS_JSON,
+  "logs": $LOG_LINES,
   "waiting_for": null,
   "iteration": $iteration,
   "started_at": "$STARTED_AT",
@@ -120,6 +146,9 @@ fail() {
     exit 1
 }
 
+has_kubectl() { command -v kubectl &>/dev/null && kubectl version --client &>/dev/null 2>&1; }
+has_helm()    { command -v helm &>/dev/null; }
+
 claude_run() {
     local prompt="$1"
     stream_conversation "user" "$prompt"
@@ -137,7 +166,8 @@ claude_run() {
 mkdir -p "$WORKSPACE"
 write_state "starting"
 log "Agent $AGENT_ID — task: ${TASK_DESCRIPTION:-<no description>}"
-log "Repo: ${REPO_URL:-<none>}"
+log "Repo:  ${REPO_URL:-<none>}"
+log "Branch: $GIT_BRANCH"
 
 # ── 1. Clone ──────────────────────────────────────────────────────────────────
 write_state "cloning" "clone"
@@ -146,49 +176,58 @@ t0=$(date +%s)
 
 [ -z "${REPO_URL:-}" ] && fail "clone" "REPO_URL is not set"
 
-CLONE_URL="$REPO_URL"
-[ -n "$GIT_TOKEN" ] && CLONE_URL=$(echo "$REPO_URL" | sed "s|https://|https://${GIT_TOKEN}@|")
-
-clone_out=$(git clone --depth 50 "$CLONE_URL" "$REPO_DIR" 2>&1) \
+log "Cloning $REPO_URL ..."
+# If GH_TOKEN is set (passed from host), use it for HTTPS auth.
+# This covers the common case where gh auth uses the macOS Keychain
+# and the ~/.config/gh mount doesn't carry the token.
+if [ -n "${GH_TOKEN:-}" ]; then
+    git config --global credential.helper "store"
+    git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+fi
+clone_out=$(git clone --depth 50 "$REPO_URL" "$REPO_DIR" 2>&1) \
     || fail "clone" "$clone_out"
 
 add_step "clone" "success" "" "$(($(date +%s) - t0))"
 publish_event "clone" "success"
-log "Cloned $REPO_URL"
+log "Cloned OK"
 
 cd "$REPO_DIR"
 git checkout -b "$GIT_BRANCH" 2>/dev/null || git checkout "$GIT_BRANCH" 2>/dev/null || true
 
-# ── 2. Provision K8s namespace ────────────────────────────────────────────────
-write_state "running" "k8s.provision"
-publish_event "k8s.provision" "started"
-
-kubectl create namespace "$K8S_NAMESPACE" 2>/dev/null || true
-kubectl label namespace "$K8S_NAMESPACE" \
-    "clutter/agent-id=$AGENT_ID" \
-    "clutter/managed=true" \
-    --overwrite 2>/dev/null || true
-
-add_step "k8s.provision" "success"
-publish_event "k8s.provision" "success"
-log "Namespace ready: $K8S_NAMESPACE"
+# ── 2. K8s namespace (optional — skip if kubectl unavailable) ─────────────────
+if has_kubectl; then
+    write_state "running" "k8s.provision"
+    publish_event "k8s.provision" "started"
+    log "Provisioning K8s namespace: $K8S_NAMESPACE"
+    kubectl create namespace "$K8S_NAMESPACE" 2>/dev/null || true
+    kubectl label namespace "$K8S_NAMESPACE" \
+        "clutter/agent-id=$AGENT_ID" "clutter/managed=true" --overwrite 2>/dev/null || true
+    add_step "k8s.provision" "success"
+    publish_event "k8s.provision" "success"
+    log "Namespace ready"
+else
+    log "kubectl not available — skipping K8s provisioning"
+    add_step "k8s.provision" "skipped"
+fi
 
 # ── 3. Query knowledge layer ──────────────────────────────────────────────────
 knowledge_context="[]"
 if [ -n "$CONTROL_PLANE_URL" ]; then
+    encoded=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$TASK_DESCRIPTION" 2>/dev/null || echo "")
     knowledge_context=$(curl -sf \
-        "$CONTROL_PLANE_URL/api/knowledge/search?q=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$TASK_DESCRIPTION")&limit=5" \
+        "$CONTROL_PLANE_URL/api/knowledge/search?q=${encoded}&limit=5" \
         2>/dev/null || echo "[]")
 fi
 add_step "knowledge.query" "success"
 publish_event "knowledge.query" "success"
+log "Knowledge context fetched"
 
 # ── 4. Claude implements the task ─────────────────────────────────────────────
 write_state "running" "claude.implement"
 publish_event "claude.implement" "started"
 t0=$(date +%s)
+log "Starting Claude implementation..."
 
-# Detect what helm values file to use
 DETECTED_VALUES=""
 if [ -n "$HELM_VALUES" ] && [ -f "$REPO_DIR/$HELM_VALUES" ]; then
     DETECTED_VALUES="$REPO_DIR/$HELM_VALUES"
@@ -198,8 +237,11 @@ elif [ -f "$REPO_DIR/values.yaml" ]; then
     DETECTED_VALUES="$REPO_DIR/values.yaml"
 fi
 
+K8S_AVAILABLE=$(has_kubectl && echo "yes" || echo "no")
+HELM_AVAILABLE=$(has_helm && echo "yes" || echo "no")
+
 IMPLEMENT_PROMPT=$(cat <<PROMPT
-You are an autonomous software agent working inside a K8s-based CI loop.
+You are an autonomous software agent.
 
 Your task:
 <task>
@@ -211,25 +253,20 @@ Relevant knowledge from previous tasks:
 ${knowledge_context}
 </knowledge>
 
-The repository has been cloned to: ${REPO_DIR}
-Your working branch: ${GIT_BRANCH}
-K8s namespace: ${K8S_NAMESPACE}
-Helm chart: ${HELM_CHART}
-${DETECTED_VALUES:+Helm values file: $DETECTED_VALUES}
+Repository cloned to: ${REPO_DIR}
+Working branch: ${GIT_BRANCH}
+K8s available: ${K8S_AVAILABLE}
+Helm available: ${HELM_AVAILABLE}
+${K8S_AVAILABLE:+K8s namespace: ${K8S_NAMESPACE}}
+${HELM_AVAILABLE:+Helm chart: ${HELM_CHART}}
+${DETECTED_VALUES:+Helm values: $DETECTED_VALUES}
 
-After this step the loop will:
-1. Build a Docker image from the repo Dockerfile (tag: ${IMAGE_REGISTRY}/${K8S_NAMESPACE}/app:<sha>)
-2. Run \`helm upgrade --install\` with the app image
-3. Run \`helm test\` — the test pod runs the test suite inside the cluster
-
-Please:
-1. Read the existing code structure
-2. Implement the task
-3. Write tests that will pass when run inside the cluster as a helm test pod
-   - For Playwright: tests should hit \`http://app.${K8S_NAMESPACE}.svc.cluster.local\`
-   - For unit tests: they run directly in the test container
-4. If the repo has no helm-values.yaml, create one that sets test.enabled=true and test.command appropriately
-5. Do NOT commit — just make the changes
+Instructions:
+1. Read the existing code and understand what already exists
+2. Implement the task — make real, committed changes
+3. Write tests appropriate for this codebase
+4. If K8s/Helm are available, write tests that will pass as a helm test pod
+5. Do NOT commit — just make the changes on disk
 
 Reply with a brief summary of what you changed.
 PROMPT
@@ -238,149 +275,125 @@ PROMPT
 impl_response=$(claude_run "$IMPLEMENT_PROMPT")
 add_step "claude.implement" "success" "" "$(($(date +%s) - t0))"
 publish_event "claude.implement" "success"
-log "Implementation complete: $(echo "$impl_response" | head -2)"
+log "Implementation: $(echo "$impl_response" | head -2)"
 
-# ── 5. Build Docker image ─────────────────────────────────────────────────────
-write_state "running" "docker.build"
-publish_event "docker.build" "started"
-t0=$(date +%s)
+# ── 5. Build Docker image (if Dockerfile present) ─────────────────────────────
+IMAGE_TAG="skip"
+if [ -f "$REPO_DIR/Dockerfile" ] && command -v docker &>/dev/null; then
+    write_state "running" "docker.build"
+    publish_event "docker.build" "started"
+    t0=$(date +%s)
+    log "Building Docker image..."
 
-SHA=$(cd "$REPO_DIR" && git rev-parse --short HEAD 2>/dev/null || date +%s)
-IMAGE_TAG="${IMAGE_REGISTRY}/${K8S_NAMESPACE}/app:${AGENT_ID}-${SHA}"
-
-if [ -f "$REPO_DIR/Dockerfile" ]; then
+    SHA=$(git rev-parse --short HEAD 2>/dev/null || date +%s)
+    IMAGE_TAG="${IMAGE_REGISTRY}/${K8S_NAMESPACE}/app:${AGENT_ID}-${SHA}"
     build_out=$(docker build -t "$IMAGE_TAG" "$REPO_DIR" 2>&1) \
         || fail "docker.build" "$build_out"
-    # Push to OrbStack's local registry so K8s can pull it
     docker push "$IMAGE_TAG" 2>&1 || true
     add_step "docker.build" "success" "" "$(($(date +%s) - t0))"
     publish_event "docker.build" "success"
     log "Image built: $IMAGE_TAG"
 else
-    # No Dockerfile — skip build, use test-only pod with a base image
     IMAGE_TAG="node:22-alpine"
     add_step "docker.build" "skipped"
-    log "No Dockerfile — using base image for test pod"
+    log "No Dockerfile or Docker unavailable — skipping image build"
 fi
 
 IMAGE_REPO=$(echo "$IMAGE_TAG" | cut -d: -f1)
 IMAGE_VER=$(echo "$IMAGE_TAG" | cut -d: -f2)
 
-# ── 6. Helm deploy + test loop ────────────────────────────────────────────────
+# ── 6. Helm deploy + test loop (only if helm + kubectl available) ──────────────
+test_passed=true
 iteration=0
-test_passed=false
 
-while [ "$iteration" -lt "$MAX_RETRIES" ]; do
-    iteration=$((iteration + 1))
-    log "=== Iteration $iteration / $MAX_RETRIES ==="
-    write_state "running" "helm.deploy" "$iteration"
-    publish_event "iteration.${iteration}" "started"
+if has_helm && has_kubectl; then
+    test_passed=false
+    while [ "$iteration" -lt "$MAX_RETRIES" ]; do
+        iteration=$((iteration + 1))
+        log "=== Helm iteration $iteration / $MAX_RETRIES ==="
+        write_state "running" "helm.deploy" "$iteration"
+        publish_event "iteration.${iteration}" "started"
 
-    # 6a. Helm upgrade --install
-    helm_args=(
-        upgrade --install app "$HELM_CHART"
-        --namespace "$K8S_NAMESPACE"
-        --wait --timeout 5m
-        --set "app.image.repository=${IMAGE_REPO}"
-        --set "app.image.tag=${IMAGE_VER}"
-        --set "test.enabled=true"
-    )
-    [ -n "$DETECTED_VALUES" ] && helm_args+=(-f "$DETECTED_VALUES")
+        helm_args=(
+            upgrade --install app "$HELM_CHART"
+            --namespace "$K8S_NAMESPACE"
+            --wait --timeout 5m
+            --set "app.image.repository=${IMAGE_REPO}"
+            --set "app.image.tag=${IMAGE_VER}"
+            --set "test.enabled=true"
+        )
+        [ -n "$DETECTED_VALUES" ] && helm_args+=(-f "$DETECTED_VALUES")
 
-    deploy_out=$(helm "${helm_args[@]}" 2>&1) || {
-        add_step "helm.deploy.${iteration}" "failed" "$deploy_out"
-        publish_event "helm.deploy" "failed" "$deploy_out"
-        log "Helm deploy failed — letting claude fix"
-    }
-    add_step "helm.deploy.${iteration}" "success"
-    publish_event "helm.deploy" "success"
+        deploy_out=$(helm "${helm_args[@]}" 2>&1) || {
+            add_step "helm.deploy.${iteration}" "failed" "$deploy_out"
+            publish_event "helm.deploy" "failed" "$deploy_out"
+            log "Helm deploy failed"
+        }
+        add_step "helm.deploy.${iteration}" "success"
+        publish_event "helm.deploy" "success"
 
-    # 6b. helm test
-    write_state "running" "helm.test" "$iteration"
-    publish_event "helm.test" "started"
+        write_state "running" "helm.test" "$iteration"
+        publish_event "helm.test" "started"
+        test_out=$(helm test app --namespace "$K8S_NAMESPACE" --logs 2>&1) || true
+        test_exit=$?
+        pod_logs=$(kubectl logs -n "$K8S_NAMESPACE" -l "app.kubernetes.io/name=app" --tail=100 --prefix 2>/dev/null || echo "")
+        publish_event "helm.test" "$([ $test_exit -eq 0 ] && echo success || echo failed)" "$test_out"
 
-    test_out=$(helm test app --namespace "$K8S_NAMESPACE" --logs 2>&1) || true
-    test_exit=$?
+        if [ $test_exit -eq 0 ]; then
+            test_passed=true
+            add_step "helm.test.${iteration}" "success"
+            log "Tests PASSED on iteration $iteration"
+            break
+        fi
 
-    # Grab pod logs for richer context
-    pod_logs=$(kubectl logs -n "$K8S_NAMESPACE" \
-        -l "app.kubernetes.io/name=app" \
-        --tail=100 --prefix 2>/dev/null || echo "")
+        add_step "helm.test.${iteration}" "failed" "$test_out"
+        log "Tests FAILED — asking claude to fix"
+        write_state "running" "claude.fix" "$iteration"
 
-    publish_event "helm.test" "$([ $test_exit -eq 0 ] && echo success || echo failed)" "$test_out"
-
-    if [ $test_exit -eq 0 ]; then
-        test_passed=true
-        add_step "helm.test.${iteration}" "success"
-        log "Tests PASSED on iteration $iteration"
-        break
-    fi
-
-    add_step "helm.test.${iteration}" "failed" "$test_out"
-    log "Tests FAILED on iteration $iteration — asking claude to fix"
-
-    # 6c. Claude fix
-    write_state "running" "claude.fix" "$iteration"
-    publish_event "claude.fix" "started"
-
-    FIX_PROMPT=$(cat <<PROMPT
-You are fixing a failing helm test. Task:
-<task>
-${TASK_DESCRIPTION}
-</task>
+        FIX_PROMPT=$(cat <<PROMPT
+Fix failing helm tests. Task: ${TASK_DESCRIPTION}
 
 helm test output (iteration ${iteration}):
-<test_output>
 ${test_out}
-</test_output>
 
 Pod logs:
-<pod_logs>
 ${pod_logs}
-</pod_logs>
 
 Repository: ${REPO_DIR}
-K8s namespace: ${K8S_NAMESPACE}
-Tests run as a pod inside the cluster — service URL: http://app.${K8S_NAMESPACE}.svc.cluster.local
-
-Please:
-1. Diagnose the root cause
-2. Fix the code (not the test spec unless the test is genuinely wrong)
-3. Make the minimal change needed to pass
-4. Summarize what you changed and why
-
+Service URL inside cluster: http://app.${K8S_NAMESPACE}.svc.cluster.local
 Iteration ${iteration} of ${MAX_RETRIES}.
+
+Diagnose and fix — minimal change to pass. Summarize what you changed.
 PROMPT
 )
+        fix_response=$(claude_run "$FIX_PROMPT")
+        add_step "claude.fix.${iteration}" "success"
+        log "Fix: $(echo "$fix_response" | head -2)"
 
-    fix_response=$(claude_run "$FIX_PROMPT")
-    add_step "claude.fix.${iteration}" "success"
-    publish_event "claude.fix" "success"
-    log "Fix: $(echo "$fix_response" | head -2)"
+        if [ -f "$REPO_DIR/Dockerfile" ] && command -v docker &>/dev/null; then
+            SHA=$(git rev-parse --short HEAD 2>/dev/null || date +%s)
+            IMAGE_TAG="${IMAGE_REGISTRY}/${K8S_NAMESPACE}/app:${AGENT_ID}-fix${iteration}-${SHA}"
+            docker build -t "$IMAGE_TAG" "$REPO_DIR" 2>/dev/null && \
+                docker push "$IMAGE_TAG" 2>/dev/null || true
+            IMAGE_REPO=$(echo "$IMAGE_TAG" | cut -d: -f1)
+            IMAGE_VER=$(echo "$IMAGE_TAG" | cut -d: -f2)
+        fi
+    done
 
-    # Rebuild image after fix
-    if [ -f "$REPO_DIR/Dockerfile" ]; then
-        SHA=$(cd "$REPO_DIR" && git rev-parse --short HEAD 2>/dev/null || date +%s)
-        IMAGE_TAG="${IMAGE_REGISTRY}/${K8S_NAMESPACE}/app:${AGENT_ID}-fix${iteration}-${SHA}"
-        docker build -t "$IMAGE_TAG" "$REPO_DIR" 2>/dev/null && \
-            docker push "$IMAGE_TAG" 2>/dev/null || true
-        IMAGE_REPO=$(echo "$IMAGE_TAG" | cut -d: -f1)
-        IMAGE_VER=$(echo "$IMAGE_TAG" | cut -d: -f2)
-    fi
-done
+    $test_passed || fail "tests" "All $MAX_RETRIES iterations exhausted without passing tests"
 
-if ! $test_passed; then
-    fail "tests" "All $MAX_RETRIES iterations exhausted without passing tests"
+    kubectl delete namespace "$K8S_NAMESPACE" --wait=false 2>/dev/null || true
+    add_step "k8s.teardown" "success"
+    log "Namespace teardown initiated"
+else
+    log "Helm/K8s not available — skipping deploy+test loop"
+    add_step "helm.test" "skipped"
 fi
 
-# ── 7. Tear down namespace ────────────────────────────────────────────────────
-kubectl delete namespace "$K8S_NAMESPACE" --wait=false 2>/dev/null || true
-add_step "k8s.teardown" "success"
-log "Namespace teardown initiated"
-
-# ── 8. Commit + push ──────────────────────────────────────────────────────────
+# ── 7. Commit + push ──────────────────────────────────────────────────────────
 write_state "running" "git.commit"
 publish_event "git.commit" "started"
+log "Committing changes..."
 
 cd "$REPO_DIR"
 git add -A
@@ -394,19 +407,19 @@ Task-ID: ${TASK_ID}
 Iterations: ${iteration}
 Co-authored-by: Clutter Agent <agent@clutter.local>"
 
-    PUSH_URL="$REPO_URL"
-    [ -n "$GIT_TOKEN" ] && PUSH_URL=$(echo "$REPO_URL" | sed "s|https://|https://${GIT_TOKEN}@|")
-    git push "$PUSH_URL" "$GIT_BRANCH" --force-with-lease 2>&1 || log "WARNING: push failed"
+    git push origin "$GIT_BRANCH" --force-with-lease 2>&1 \
+        || log "WARNING: push failed (check gh auth)"
     add_step "git.commit" "success"
 fi
 publish_event "git.commit" "success"
 
-# ── 9. Create PR ──────────────────────────────────────────────────────────────
+# ── 8. Create PR ──────────────────────────────────────────────────────────────
 write_state "running" "gh.pr"
 publish_event "gh.pr" "started"
+log "Creating PR..."
 
 PR_URL=""
-if command -v gh &>/dev/null && [ -n "$(git remote get-url origin 2>/dev/null)" ]; then
+if command -v gh &>/dev/null; then
     PR_BODY=$(cat <<PRBODY
 ## Summary
 
@@ -414,11 +427,7 @@ ${TASK_DESCRIPTION}
 
 **Agent:** ${AGENT_ID}
 **Task ID:** ${TASK_ID}
-**Test iterations:** ${iteration}
-
-## Test results
-
-All helm tests passing after ${iteration} iteration(s).
+**Iterations:** ${iteration}
 
 *Created automatically by [Clutter](https://github.com/markkovari/clutter)*
 PRBODY
@@ -427,21 +436,22 @@ PRBODY
         --head "$GIT_BRANCH" \
         --base "main" \
         --title "agent(${AGENT_ID}): ${TASK_DESCRIPTION:0:72}" \
-        --body "$PR_BODY" 2>/dev/null || echo "")
-    [ -n "$PR_URL" ] && log "PR: $PR_URL" || log "PR skipped"
+        --body "$PR_BODY" 2>&1 | grep "https://" || echo "")
+    [ -n "$PR_URL" ] && log "PR: $PR_URL" || log "PR skipped (gh pr create returned no URL)"
 fi
 
 add_step "gh.pr" "$([ -n "$PR_URL" ] && echo success || echo skipped)"
 publish_event "gh.pr" "$([ -n "$PR_URL" ] && echo success || echo skipped)"
 
-if [ -n "$PR_URL" ] && [ -n "$CONTROL_PLANE_URL" ]; then
+if [ -n "$CONTROL_PLANE_URL" ]; then
     curl -sf -X PATCH "$CONTROL_PLANE_URL/api/tasks/$TASK_ID" \
         -H "Content-Type: application/json" \
-        -d "{\"pr_url\": \"$PR_URL\", \"branch_name\": \"$GIT_BRANCH\"}" 2>/dev/null || true
+        -d "{\"pr_url\": $([ -n "$PR_URL" ] && echo "\"$PR_URL\"" || echo "null"), \"branch_name\": \"$GIT_BRANCH\"}" \
+        2>/dev/null || true
 fi
 
-# ── 10. Done ──────────────────────────────────────────────────────────────────
+# ── 9. Done ───────────────────────────────────────────────────────────────────
+log "Done. PR: ${PR_URL:-none}  Iterations: ${iteration}"
 write_state "done"
 publish_event "pipeline" "success"
 stream_conversation "system" "Task complete. PR: ${PR_URL:-none}. Iterations: ${iteration}."
-log "Done. PR: ${PR_URL:-none}  Iterations: ${iteration}"

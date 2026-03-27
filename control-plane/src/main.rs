@@ -10,6 +10,7 @@ mod store;
 mod tasks;
 
 use anyhow::Result;
+use bollard::container::WaitContainerOptions;
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt as _;
 use std::sync::Arc;
@@ -838,8 +839,22 @@ async fn agent_worker(
         // Container name must be unique
         let container_name = format!("clutter-{agent_id}-{}", &task_id[..task_id.len().min(8)]);
 
-        // Pass task metadata into the container
-        let env_extra = vec![
+        // Pass task metadata into the container.
+        // GH_TOKEN: try `gh auth token` first; fall back to GITHUB_TOKEN env var.
+        // This is needed because gh often stores the token in the macOS Keychain
+        // rather than in ~/.config/gh/hosts.yml, so the mounted directory is empty.
+        let gh_token = std::process::Command::new("gh")
+            .args(["auth", "token"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("GITHUB_TOKEN").ok())
+            .or_else(|| std::env::var("GH_TOKEN").ok())
+            .unwrap_or_default();
+
+        let mut env_extra = vec![
             format!("AGENT_ID={agent_id}"),
             format!("TASK_ID={task_id}"),
             format!("TASK_DESCRIPTION={}", task.description),
@@ -847,6 +862,9 @@ async fn agent_worker(
             format!("NATS_URL={nats_url}"),
             format!("GIT_BRANCH={branch}"),
         ];
+        if !gh_token.is_empty() {
+            env_extra.push(format!("GH_TOKEN={gh_token}"));
+        }
 
         let container = match AgentContainer::start(image, effective_repo, &container_name, volumes, &env_extra).await {
             Ok(c) => c,
@@ -861,7 +879,7 @@ async fn agent_worker(
         tracker.lock().await.update(agent_id, vec![]);
 
         // Poll loop
-        let poll_result = poll_loop_swarm(&container, poll, agent_id, &tracker).await;
+        let poll_result = poll_loop_swarm(&container, poll, agent_id, &task_id, &tracker, &broadcaster).await;
 
         // Cleanup container
         if let Err(e) = container.cleanup().await {
@@ -960,81 +978,167 @@ async fn agent_worker(
     }
 }
 
-/// Poll loop variant for swarm workers — also updates the conflict tracker with
-/// files the agent is currently modifying (detected from step names).
+/// Event-driven swarm worker loop.
+///
+/// Instead of sleeping and re-polling, we:
+/// 1. Spawn a background task that calls `container.wait_for_exit()` — this
+///    blocks in Docker's event API (no CPU spin) until the container stops.
+/// 2. In the foreground, tick every `interval` to stream new log lines and
+///    step updates to WebSocket clients.
+/// 3. The moment the wait task fires we do one final state read and return.
+///
+/// Net result: no `sleep` busy-poll — the loop only wakes when there's
+/// something to do.
 async fn poll_loop_swarm(
     container: &AgentContainer,
     interval: Duration,
     agent_id: &str,
+    task_id: &str,
     tracker: &Arc<Mutex<ConflictTracker>>,
+    broadcaster: &Broadcaster,
 ) -> Result<()> {
     let mut last_step_count = 0;
+    let mut last_log_count = 0;
+
+    // Kick off the exit-wait in a background task so we can select! on it.
+    let container_id = container.id().to_string();
+    let docker_wait = {
+        let cid = container_id.clone();
+        // We need a fresh Docker handle — AgentContainer doesn't expose it,
+        // so we connect a second one (cheap: just a local Unix socket handle).
+        async move {
+            let docker = bollard::Docker::connect_with_local_defaults()?;
+            let mut stream = docker.wait_container(
+                &cid,
+                Some(WaitContainerOptions { condition: "not-running" }),
+            );
+            let code = match stream.next().await {
+                Some(Ok(body)) => body.status_code,
+                _ => 0,
+            };
+            anyhow::Ok(code)
+        }
+    };
+    tokio::pin!(docker_wait);
+
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        tokio::time::sleep(interval).await;
+        tokio::select! {
+            // Container exited — do a final state read then return.
+            exit_result = &mut docker_wait => {
+                let exit_code = exit_result.unwrap_or(1);
 
-        let running = container.is_running().await.unwrap_or(false);
+                // Final state read
+                match container.read_state().await {
+                    Ok(Some(state)) => {
+                        flush_steps(&state, &mut last_step_count, agent_id);
+                        flush_logs(&state, &mut last_log_count, agent_id, task_id, broadcaster);
+                        let touched: Vec<String> =
+                            state.steps.iter().map(|s| s.name.clone()).collect();
+                        tracker.lock().await.update(agent_id, touched);
 
-        match container.read_state().await {
-            Ok(Some(state)) => {
-                for step in state.steps.iter().skip(last_step_count) {
-                    let icon = match step.status {
-                        StepStatus::Success => "+",
-                        StepStatus::Failed => "!",
-                        StepStatus::Running => ">",
-                        StepStatus::Skipped => "-",
-                        StepStatus::Pending => ".",
-                    };
-                    info!(
-                        "[{agent_id}][{icon}] {} {} {}",
-                        step.name,
-                        step.status,
-                        step.error.as_deref().unwrap_or(""),
-                    );
-                }
-                last_step_count = state.steps.len();
-
-                // Update conflict tracker with step names as proxy for touched files
-                // (full file tracking would require git diff inside container — Phase 3+)
-                let touched: Vec<String> =
-                    state.steps.iter().map(|s| s.name.clone()).collect();
-                tracker.lock().await.update(agent_id, touched);
-
-                match state.status {
-                    AgentStatus::Done => return Ok(()),
-                    AgentStatus::Failed => {
-                        let err_msg = state
-                            .steps
-                            .iter()
-                            .rev()
-                            .find(|s| s.status == StepStatus::Failed)
-                            .and_then(|s| s.error.as_deref())
-                            .unwrap_or("unknown error");
-                        anyhow::bail!("Agent failed: {err_msg}");
+                        match state.status {
+                            AgentStatus::Done => return Ok(()),
+                            AgentStatus::Failed => {
+                                let err_msg = state
+                                    .steps.iter().rev()
+                                    .find(|s| s.status == StepStatus::Failed)
+                                    .and_then(|s| s.error.as_deref())
+                                    .unwrap_or("unknown error");
+                                anyhow::bail!("Agent failed: {err_msg}");
+                            }
+                            _ => {}
+                        }
                     }
-                    AgentStatus::WaitingForInput => {
-                        info!(
-                            agent = %agent_id,
-                            waiting_for = ?state.waiting_for,
-                            "Agent waiting for input"
-                        );
+                    Ok(None) => {
+                        if exit_code != 0 {
+                            anyhow::bail!("Container exited (code {exit_code}) before writing state.json");
+                        }
                     }
-                    _ => {}
+                    Err(e) => warn!(agent = %agent_id, "Final state read error: {e}"),
                 }
-            }
-            Ok(None) => {
-                if !running {
-                    anyhow::bail!("Container exited before writing state.json");
+
+                if exit_code != 0 {
+                    anyhow::bail!("Container exited with code {exit_code}");
                 }
+                return Ok(());
             }
-            Err(e) => {
-                warn!(agent = %agent_id, "State read error: {e}");
+
+            // Periodic tick — stream new logs/steps while container is alive.
+            _ = ticker.tick() => {
+                match container.read_state().await {
+                    Ok(Some(state)) => {
+                        flush_steps(&state, &mut last_step_count, agent_id);
+                        flush_logs(&state, &mut last_log_count, agent_id, task_id, broadcaster);
+
+                        let touched: Vec<String> =
+                            state.steps.iter().map(|s| s.name.clone()).collect();
+                        tracker.lock().await.update(agent_id, touched);
+
+                        match state.status {
+                            AgentStatus::Done => return Ok(()),
+                            AgentStatus::Failed => {
+                                let err_msg = state
+                                    .steps.iter().rev()
+                                    .find(|s| s.status == StepStatus::Failed)
+                                    .and_then(|s| s.error.as_deref())
+                                    .unwrap_or("unknown error");
+                                anyhow::bail!("Agent failed: {err_msg}");
+                            }
+                            AgentStatus::WaitingForInput => {
+                                info!(
+                                    agent = %agent_id,
+                                    waiting_for = ?state.waiting_for,
+                                    "Agent waiting for input"
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(None) => {} // state.json not written yet — keep waiting
+                    Err(e) => warn!(agent = %agent_id, "State read error: {e}"),
+                }
             }
         }
+    }
+}
 
-        if !running {
-            anyhow::bail!("Container exited unexpectedly");
-        }
+fn flush_steps(state: &crate::state::AgentState, last: &mut usize, agent_id: &str) {
+    for step in state.steps.iter().skip(*last) {
+        let icon = match step.status {
+            StepStatus::Success => "+",
+            StepStatus::Failed => "!",
+            StepStatus::Running => ">",
+            StepStatus::Skipped => "-",
+            StepStatus::Pending => ".",
+        };
+        info!(
+            "[{agent_id}][{icon}] {} {} {}",
+            step.name,
+            step.status,
+            step.error.as_deref().unwrap_or(""),
+        );
+    }
+    *last = state.steps.len();
+}
+
+fn flush_logs(
+    state: &crate::state::AgentState,
+    last: &mut usize,
+    agent_id: &str,
+    task_id: &str,
+    broadcaster: &Broadcaster,
+) {
+    if state.logs.len() > *last {
+        let new_lines = state.logs[*last..].to_vec();
+        *last = state.logs.len();
+        let _ = broadcaster.send(crate::broadcast::WsEvent::SystemLog {
+            agent_id: agent_id.to_string(),
+            task_id: task_id.to_string(),
+            lines: new_lines,
+        });
     }
 }
 

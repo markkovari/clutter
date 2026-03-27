@@ -226,30 +226,37 @@ impl EventStore {
     }
 
     /// Atomically claim the oldest open task for an agent.
-    /// Returns the claimed task, or None if no open tasks exist.
+    ///
+    /// Two-step: find the oldest open task ID, then UPDATE that specific record
+    /// with a guard (`WHERE status = 'open'`).  SurrealDB serialises writes per
+    /// record, so if another agent races and claims first the UPDATE will match
+    /// 0 rows and we return None.
     pub async fn claim_task(&self, agent_id: &str) -> Result<Option<Task>> {
-        // Find the oldest open task ID first.
-        let mut sel = self
-            .db
-            .query("SELECT meta::id(id) AS id, created_at FROM tasks WHERE status = 'open' ORDER BY created_at ASC LIMIT 1")
-            .await
+        // Step 1: find the oldest open task ID.
+        // Reuse list_tasks which is already proven to work, then filter in Rust.
+        let open_tasks = self.list_tasks(Some(&TaskStatus::Open)).await
             .context("Failed to find open task")?;
-        let rows: Vec<serde_json::Value> = sel.take(0).unwrap_or_default();
-        let task_id = match rows.into_iter().next().and_then(|r| r["id"].as_str().map(|s| s.to_string())) {
+        let task_id = match open_tasks.into_iter().next().and_then(|t| t.id) {
             Some(id) => id,
             None => return Ok(None),
         };
 
-        // Apply the claim using inline-ID pattern (multiple binds break WHERE meta::id).
+        // Step 2: claim that specific record only if it's still open.
+        // The WHERE status = 'open' guard prevents double-claiming.
         let agent_escaped = agent_id.replace('\'', "\\'");
         let q = format!(
-            "UPDATE tasks SET status = 'claimed', claimed_by = '{agent_escaped}', updated_at = time::now() WHERE meta::id(id) = '{task_id}'"
+            "UPDATE type::thing('tasks', '{task_id}') \
+             SET status = 'claimed', claimed_by = '{agent_escaped}', updated_at = time::now() \
+             WHERE status = 'open'"
         );
-        self.db.query(q).await.context("Failed to claim task")?;
+        self.db.query(q).await.context("Failed to update task claim")?;
 
-        // Return the task by re-reading it.
-        let tasks = self.list_tasks(None).await?;
-        Ok(tasks.into_iter().find(|t| t.id.as_deref() == Some(task_id.as_str())))
+        // Re-read to confirm we won the race (claimed_by = us).
+        let all = self.list_tasks(None).await?;
+        Ok(all
+            .into_iter()
+            .find(|t| t.id.as_deref() == Some(task_id.as_str())
+                && t.claimed_by.as_deref() == Some(agent_id)))
     }
 
     /// Mark a task as in_progress.

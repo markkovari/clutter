@@ -8,6 +8,9 @@ pub struct AgentState {
     pub current_step: Option<String>,
     pub steps: Vec<StepResult>,
     pub waiting_for: Option<String>,
+    /// Raw log lines from the agent runner (tail of agent.log).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logs: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

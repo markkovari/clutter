@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
 use bollard::container::{
     Config, CreateContainerOptions, RemoveContainerOptions, StartContainerOptions,
+    WaitContainerOptions,
 };
 use bollard::Docker;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt as _, TryStreamExt};
 use tracing::info;
 
 use crate::state::AgentState;
@@ -33,20 +34,28 @@ impl AgentContainer {
         // Parse volume mounts: "host:container" or "host:container:ro"
         let mut binds: Vec<String> = volumes.to_vec();
 
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+        let home = std::path::PathBuf::from(
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_else(|_| "/root".to_string()),
+        );
+
+        // Helper: if host path exists, add a bind mount to the container.
+        let mut try_mount = |host: std::path::PathBuf, container: &str, opts: &str| {
+            if host.exists() {
+                let host_str = host.to_string_lossy();
+                binds.push(format!("{host_str}:{container}:{opts}"));
+            }
+        };
 
         // Mount the host's Claude Code auth so the agent reuses the local session.
-        // No ANTHROPIC_API_KEY env var needed.
-        let claude_dir = format!("{home}/.claude");
-        if std::path::Path::new(&claude_dir).exists() {
-            binds.push(format!("{claude_dir}:/root/.claude:ro"));
-        }
+        try_mount(home.join(".claude"), "/root/.claude", "ro");
 
         // Mount kubeconfig so helm/kubectl inside the agent hits the host cluster.
-        let kube_config = format!("{home}/.kube/config");
-        if std::path::Path::new(&kube_config).exists() {
-            binds.push(format!("{kube_config}:/root/.kube/config:ro"));
-        }
+        try_mount(home.join(".kube").join("config"), "/root/.kube/config", "ro");
+
+        // Mount gh auth so the agent can push branches and create PRs without a token.
+        try_mount(home.join(".config").join("gh"), "/root/.config/gh", "ro");
 
         // Mount Docker socket so the agent can build images for the cluster.
         binds.push("/var/run/docker.sock:/var/run/docker.sock".to_string());
@@ -59,7 +68,7 @@ impl AgentContainer {
             env: Some(env),
             host_config: Some(bollard::models::HostConfig {
                 binds: Some(binds),
-                group_add: Some(vec!["docker".to_string()]),
+                // No group_add needed — agent runs as root and owns the socket mount.
                 ..Default::default()
             }),
             ..Default::default()
@@ -165,5 +174,24 @@ impl AgentContainer {
 
     pub fn id(&self) -> &str {
         &self.container_id
+    }
+
+    /// Block until the container exits, returning its exit code.
+    /// Uses Docker's wait API — no polling, purely event-driven.
+    pub async fn wait_for_exit(&self) -> Result<i64> {
+        let mut stream = self.docker.wait_container(
+            &self.container_id,
+            Some(WaitContainerOptions {
+                condition: "not-running",
+            }),
+        );
+
+        while let Some(result) = stream.next().await {
+            let body = result.context("wait_container stream error")?;
+            return Ok(body.status_code);
+        }
+
+        // Stream ended without a result — treat as exit code 0
+        Ok(0)
     }
 }
