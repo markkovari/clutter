@@ -1173,9 +1173,12 @@ async fn poll_loop_swarm(
                         }
                     }
                     Ok(None) => {
-                        if exit_code != 0 {
-                            anyhow::bail!("Container exited (code {exit_code}) before writing state.json");
-                        }
+                        // No state.json means the agent didn't complete its pipeline.
+                        // Even with exit code 0, this is a failure (e.g. entrypoint crash).
+                        anyhow::bail!(
+                            "Container exited (code {exit_code}) without writing state.json — \
+                             agent likely crashed before starting the pipeline"
+                        );
                     }
                     Err(e) => warn!(agent = %agent_id, "Final state read error: {e}"),
                 }

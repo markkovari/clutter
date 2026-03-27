@@ -1,5 +1,5 @@
 # ── Build agent-runner binary ──────────────────────────────────────────────────
-FROM rust:1.82-slim AS builder
+FROM rust:1.88-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
@@ -9,10 +9,12 @@ WORKDIR /build
 # Copy workspace root files
 COPY Cargo.toml Cargo.lock ./
 
-# Copy only the agent-runner crate (and a stub for control-plane so the workspace resolves)
+# Copy only the agent-runner crate (and stubs for control-plane so the workspace resolves)
 COPY agent-runner/ agent-runner/
-RUN mkdir -p control-plane/src && echo 'fn main() {}' > control-plane/src/main.rs
 COPY control-plane/Cargo.toml control-plane/Cargo.toml
+RUN mkdir -p control-plane/src \
+    && echo 'fn main() {}' > control-plane/src/main.rs \
+    && echo '' > control-plane/src/lib.rs
 
 RUN cargo build --release -p clutter-agent-runner
 
@@ -88,7 +90,7 @@ WORKDIR /workspace
 COPY --from=builder /build/target/release/agent-runner /usr/local/bin/agent-runner
 
 # Keep bash script as fallback
-COPY agent-runner.sh /usr/local/bin/agent-runner-sh
+COPY agent-image/agent-runner.sh /usr/local/bin/agent-runner-sh
 RUN chmod +x /usr/local/bin/agent-runner-sh
 
 ENTRYPOINT ["agent-runner"]
