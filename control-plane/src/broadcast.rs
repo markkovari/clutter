@@ -8,7 +8,7 @@ pub enum WsEvent {
     ConversationTurn {
         agent_id: String,
         task_id: String,
-        role: String,  // user | assistant | system
+        role: String, // user | assistant | system
         content: String,
         timestamp: String,
     },

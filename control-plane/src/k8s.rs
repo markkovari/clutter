@@ -5,9 +5,9 @@ use k8s_openapi::api::networking::v1::NetworkPolicy;
 use k8s_openapi::api::rbac::v1::{Role, RoleBinding, RoleRef, Subject};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::{
+    Client,
     api::{Api, DeleteParams, PostParams},
     runtime::watcher,
-    Client,
 };
 use std::collections::BTreeMap;
 use tracing::info;
@@ -176,10 +176,15 @@ pub async fn helm_deploy(
     extra_args: &[&str],
 ) -> Result<String> {
     let mut args = vec![
-        "upgrade", "--install", release, chart,
-        "--namespace", &ns.name,
+        "upgrade",
+        "--install",
+        release,
+        chart,
+        "--namespace",
+        &ns.name,
         "--wait",
-        "--timeout", "5m",
+        "--timeout",
+        "5m",
     ];
     if let Some(vf) = values_file {
         args.extend_from_slice(&["-f", vf]);
@@ -225,8 +230,10 @@ pub async fn pod_logs(ns: &KubeNamespace, label_selector: &str) -> Result<String
     let out = tokio::process::Command::new("kubectl")
         .args([
             "logs",
-            "-n", &ns.name,
-            "-l", label_selector,
+            "-n",
+            &ns.name,
+            "-l",
+            label_selector,
             "--tail=200",
             "--prefix",
         ])
@@ -241,7 +248,7 @@ pub async fn pod_logs(ns: &KubeNamespace, label_selector: &str) -> Result<String
 /// app Helm chart in a given namespace.
 ///
 /// - `config` — non-sensitive key/value pairs (e.g. AGENT_ID, TASK_ID,
-///              CONTROL_PLANE_URL, NATS_URL, GIT_BRANCH)
+///   CONTROL_PLANE_URL, NATS_URL, GIT_BRANCH)
 /// - `secrets` — sensitive key/value pairs (e.g. ANTHROPIC_API_KEY, GIT_TOKEN)
 ///
 /// The app Helm chart references these via `envFrom` so agent pods receive
@@ -257,9 +264,7 @@ pub async fn provision_agent_config(
         metadata: ObjectMeta {
             name: Some("clutter-agent-config".into()),
             namespace: Some(ns.name.clone()),
-            labels: Some(BTreeMap::from([
-                ("clutter/managed".into(), "true".into()),
-            ])),
+            labels: Some(BTreeMap::from([("clutter/managed".into(), "true".into())])),
             ..Default::default()
         },
         data: Some(config),
@@ -270,7 +275,9 @@ pub async fn provision_agent_config(
         Ok(_) => info!(ns = %ns.name, "ConfigMap clutter-agent-config created"),
         Err(kube::Error::Api(e)) if e.code == 409 => {
             // Replace existing
-            cm_api.replace("clutter-agent-config", &PostParams::default(), &cm).await
+            cm_api
+                .replace("clutter-agent-config", &PostParams::default(), &cm)
+                .await
                 .context("Failed to replace ConfigMap")?;
             info!(ns = %ns.name, "ConfigMap clutter-agent-config updated");
         }
@@ -284,9 +291,7 @@ pub async fn provision_agent_config(
         metadata: ObjectMeta {
             name: Some("clutter-agent-secrets".into()),
             namespace: Some(ns.name.clone()),
-            labels: Some(BTreeMap::from([
-                ("clutter/managed".into(), "true".into()),
-            ])),
+            labels: Some(BTreeMap::from([("clutter/managed".into(), "true".into())])),
             ..Default::default()
         },
         string_data: Some(string_data),
@@ -295,7 +300,9 @@ pub async fn provision_agent_config(
     match secret_api.create(&PostParams::default(), &secret).await {
         Ok(_) => info!(ns = %ns.name, "Secret clutter-agent-secrets created"),
         Err(kube::Error::Api(e)) if e.code == 409 => {
-            secret_api.replace("clutter-agent-secrets", &PostParams::default(), &secret).await
+            secret_api
+                .replace("clutter-agent-secrets", &PostParams::default(), &secret)
+                .await
                 .context("Failed to replace Secret")?;
             info!(ns = %ns.name, "Secret clutter-agent-secrets updated");
         }
@@ -477,8 +484,7 @@ impl AgentJob {
         let jobs_api: Api<Job> = Api::namespaced(self.client.clone(), &self.namespace);
         let name = self.job_name.clone();
 
-        let watcher_config =
-            watcher::Config::default().fields(&format!("metadata.name={name}"));
+        let watcher_config = watcher::Config::default().fields(&format!("metadata.name={name}"));
         let mut stream = Box::pin(watcher(jobs_api, watcher_config));
 
         loop {
@@ -513,9 +519,7 @@ impl AgentJob {
             .delete(
                 &self.job_name,
                 &DeleteParams {
-                    propagation_policy: Some(
-                        kube::api::PropagationPolicy::Foreground,
-                    ),
+                    propagation_policy: Some(kube::api::PropagationPolicy::Foreground),
                     ..Default::default()
                 },
             )

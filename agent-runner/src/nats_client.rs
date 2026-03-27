@@ -1,4 +1,3 @@
-use anyhow::Result;
 use async_nats::Client;
 use tracing::warn;
 
@@ -38,7 +37,10 @@ impl NatsPublisher {
         let Some(client) = &self.client else { return };
         let now = chrono::Utc::now().to_rfc3339();
         let error_json = match error {
-            Some(e) => format!("\"{}\"", e.replace('"', "\\\"").chars().take(500).collect::<String>()),
+            Some(e) => format!(
+                "\"{}\"",
+                e.replace('"', "\\\"").chars().take(500).collect::<String>()
+            ),
             None => "null".to_string(),
         };
         let payload = format!(
@@ -59,17 +61,23 @@ impl NatsPublisher {
     }
 
     pub async fn flush_logs(&mut self) {
-        if self.log_buffer.is_empty() { return; }
+        if self.log_buffer.is_empty() {
+            return;
+        }
         let Some(client) = &self.client else {
             self.log_buffer.clear();
             return;
         };
-        let lines_json: Vec<String> = self.log_buffer.iter()
+        let lines_json: Vec<String> = self
+            .log_buffer
+            .iter()
             .map(|l| format!("\"{}\"", l.replace('\\', "\\\\").replace('"', "\\\"")))
             .collect();
         let payload = format!(
             r#"{{"agent_id":"{}","task_id":"{}","lines":[{}]}}"#,
-            self.agent_id, self.task_id, lines_json.join(",")
+            self.agent_id,
+            self.task_id,
+            lines_json.join(",")
         );
         let subject = format!("agent.{}.logs", self.agent_id);
         let _ = client.publish(subject, payload.into()).await;
@@ -79,7 +87,10 @@ impl NatsPublisher {
     pub async fn publish_conversation(&self, role: &str, content: &str) {
         let Some(client) = &self.client else { return };
         let now = chrono::Utc::now().to_rfc3339();
-        let escaped = content.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+        let escaped = content
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
         let payload = format!(
             r#"{{"agent_id":"{}","task_id":"{}","role":"{}","content":"{}","timestamp":"{}"}}"#,
             self.agent_id, self.task_id, role, escaped, now

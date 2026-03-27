@@ -37,7 +37,13 @@ impl AgentState {
         }
     }
 
-    pub fn add_step(&mut self, name: &str, status: &'static str, error: Option<String>, duration: Option<u64>) {
+    pub fn add_step(
+        &mut self,
+        name: &str,
+        status: &'static str,
+        error: Option<String>,
+        duration: Option<u64>,
+    ) {
         self.steps.push(Step {
             name: name.to_string(),
             status,

@@ -22,7 +22,10 @@ pub struct Task {
     #[serde(default, deserialize_with = "deser_u32_or_null")]
     pub attempts: u32,
     /// Maximum retry attempts before the task stays failed (0 = no retries).
-    #[serde(default = "default_max_attempts", deserialize_with = "deser_u32_or_null_3")]
+    #[serde(
+        default = "default_max_attempts",
+        deserialize_with = "deser_u32_or_null_3"
+    )]
     pub max_attempts: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

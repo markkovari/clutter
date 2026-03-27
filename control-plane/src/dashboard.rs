@@ -1,18 +1,18 @@
 use std::sync::Arc;
 
 use axum::{
+    Router,
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::StatusCode,
     response::{IntoResponse, Json},
     routing::{get, post},
-    Router,
 };
 use serde::Deserialize;
-use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
+use tokio_stream::wrappers::BroadcastStream;
 use tower_http::{cors::CorsLayer, services::ServeDir};
 use tracing::info;
 
@@ -38,7 +38,11 @@ pub fn build_router_with_nats(
     broadcaster: Broadcaster,
     nats_url: Option<String>,
 ) -> Router {
-    let state = AppState { store, broadcaster, nats_url };
+    let state = AppState {
+        store,
+        broadcaster,
+        nats_url,
+    };
 
     // Serve static files from ./static if the directory exists, falling back
     // gracefully when running from the repo root during development.
@@ -47,12 +51,22 @@ pub fn build_router_with_nats(
         .and_then(|p| p.parent().map(|d| d.join("../static")))
         .unwrap_or_else(|| std::path::PathBuf::from("static"));
     let fallback_dir = std::path::PathBuf::from("control-plane/static");
-    let serve_dir = if static_dir.exists() { static_dir } else { fallback_dir };
+    let serve_dir = if static_dir.exists() {
+        static_dir
+    } else {
+        fallback_dir
+    };
 
     Router::new()
         .route("/ws", get(ws_handler))
         .route("/api/tasks", get(list_tasks).post(create_task))
-        .route("/api/tasks/:id", get(get_task).patch(patch_task).put(update_task).delete(delete_task))
+        .route(
+            "/api/tasks/:id",
+            get(get_task)
+                .patch(patch_task)
+                .put(update_task)
+                .delete(delete_task),
+        )
         .route("/api/tasks/:id/requeue", post(requeue_task))
         .route("/api/tasks/:id/heartbeat", post(heartbeat_task))
         .route("/api/tasks/:id/events", get(list_task_events))
@@ -92,10 +106,7 @@ pub async fn serve(
 
 // ── WebSocket ─────────────────────────────────────────────────────────────────
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws(socket, state.broadcaster))
 }
 
@@ -103,7 +114,7 @@ async fn handle_ws(mut socket: WebSocket, broadcaster: Broadcaster) {
     let mut rx = BroadcastStream::new(broadcaster.subscribe());
     while let Some(Ok(event)) = rx.next().await {
         let msg = match serde_json::to_string(&event) {
-            Ok(s) => Message::Text(s.into()),
+            Ok(s) => Message::Text(s),
             Err(_) => continue,
         };
         if socket.send(msg).await.is_err() {

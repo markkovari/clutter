@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use tracing::info;
 
 /// Create a pull request via the GitHub CLI (`gh`).
@@ -29,11 +29,7 @@ pub async fn create_pr(
     // Create PR via gh CLI
     let output = tokio::process::Command::new("gh")
         .args([
-            "pr", "create",
-            "--repo", &format!("origin"),
-            "--head", branch,
-            "--base", base,
-            "--title", title,
+            "pr", "create", "--repo", "origin", "--head", branch, "--base", base, "--title", title,
             "--body", body,
         ])
         .current_dir(repo_path)
@@ -53,16 +49,9 @@ pub async fn create_pr(
 
 /// Commit all changes in repo_path to a new branch and push.
 /// Returns the branch name.
-pub async fn commit_and_push(
-    repo_path: &str,
-    branch: &str,
-    commit_message: &str,
-) -> Result<()> {
+pub async fn commit_and_push(repo_path: &str, branch: &str, commit_message: &str) -> Result<()> {
     for (args, label) in [
-        (
-            vec!["checkout", "-b", branch],
-            "git checkout -b",
-        ),
+        (vec!["checkout", "-b", branch], "git checkout -b"),
         (vec!["add", "-A"], "git add"),
     ] {
         let out = tokio::process::Command::new("git")
@@ -87,7 +76,9 @@ pub async fn commit_and_push(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         // "nothing to commit" is not an error for our purposes
-        if stderr.contains("nothing to commit") || String::from_utf8_lossy(&out.stdout).contains("nothing to commit") {
+        if stderr.contains("nothing to commit")
+            || String::from_utf8_lossy(&out.stdout).contains("nothing to commit")
+        {
             info!("Nothing to commit on branch {branch}");
             return Ok(());
         }

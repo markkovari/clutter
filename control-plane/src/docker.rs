@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
+use bollard::Docker;
 use bollard::container::{
     Config, CreateContainerOptions, RemoveContainerOptions, StartContainerOptions,
     WaitContainerOptions,
 };
-use bollard::Docker;
 use futures_util::{StreamExt as _, TryStreamExt};
 use tracing::info;
 
@@ -21,7 +21,13 @@ impl AgentContainer {
     /// - `image`: Docker image name (e.g., "clutter-agent:latest")
     /// - `repo_url`: Git URL the agent will clone
     /// - `name`: Container name for identification
-    pub async fn start(image: &str, repo_url: &str, name: &str, volumes: &[String], extra_env: &[String]) -> Result<Self> {
+    pub async fn start(
+        image: &str,
+        repo_url: &str,
+        name: &str,
+        volumes: &[String],
+        extra_env: &[String],
+    ) -> Result<Self> {
         let docker =
             Docker::connect_with_local_defaults().context("Failed to connect to Docker daemon")?;
 
@@ -54,10 +60,18 @@ impl AgentContainer {
         try_mount(home.join(".claude.json"), "/home/agent/.claude.json", "rw");
 
         // Mount kubeconfig so helm/kubectl inside the agent hits the host cluster.
-        try_mount(home.join(".kube").join("config"), "/home/agent/.kube/config", "ro");
+        try_mount(
+            home.join(".kube").join("config"),
+            "/home/agent/.kube/config",
+            "ro",
+        );
 
         // Mount gh CLI auth so the agent can create PRs.
-        try_mount(home.join(".config").join("gh"), "/home/agent/.config/gh", "ro");
+        try_mount(
+            home.join(".config").join("gh"),
+            "/home/agent/.config/gh",
+            "ro",
+        );
 
         // Mount SSH keys so the agent can clone/push via SSH without any token.
         // git is configured (in the Dockerfile) to rewrite https → ssh for github.com.
@@ -67,7 +81,10 @@ impl AgentContainer {
         // We mount the directory and generate a container-adapted SSH config.
         let ssh_dir = home.join(".ssh");
         if ssh_dir.exists() {
-            binds.push(format!("{}:/home/agent/.ssh-host:ro", ssh_dir.to_string_lossy()));
+            binds.push(format!(
+                "{}:/home/agent/.ssh-host:ro",
+                ssh_dir.to_string_lossy()
+            ));
 
             // Generate a container SSH config that rewrites key paths
             let ssh_config_path = std::env::temp_dir().join(format!("clutter-ssh-{name}"));
@@ -75,15 +92,22 @@ impl AgentContainer {
                 let home_str = home.to_string_lossy();
                 let container_config = host_config.replace(&*home_str, "/home/agent");
                 // Also fix paths that reference .ssh directly
-                let container_config = container_config.replace("/home/agent/.ssh", "/home/agent/.ssh-host");
+                let container_config =
+                    container_config.replace("/home/agent/.ssh", "/home/agent/.ssh-host");
                 let _ = std::fs::write(&ssh_config_path, container_config);
-                binds.push(format!("{}:/home/agent/.ssh/config:ro", ssh_config_path.to_string_lossy()));
+                binds.push(format!(
+                    "{}:/home/agent/.ssh/config:ro",
+                    ssh_config_path.to_string_lossy()
+                ));
             }
 
             // Mount known_hosts if it exists
             let known_hosts = ssh_dir.join("known_hosts");
             if known_hosts.exists() {
-                binds.push(format!("{}:/home/agent/.ssh/known_hosts:ro", known_hosts.to_string_lossy()));
+                binds.push(format!(
+                    "{}:/home/agent/.ssh/known_hosts:ro",
+                    known_hosts.to_string_lossy()
+                ));
             }
 
             // Mount all key files individually (they're in the -host dir, config points there)
@@ -117,15 +141,14 @@ impl AgentContainer {
         // Extract GH_TOKEN from `gh auth token` so gh CLI works inside the container.
         // macOS stores the token in Keychain, not in config files, so mounting
         // ~/.config/gh alone is not enough.
-        if !env.iter().any(|e| e.starts_with("GH_TOKEN=")) {
-            if let Ok(output) = std::process::Command::new("gh")
+        if !env.iter().any(|e| e.starts_with("GH_TOKEN="))
+            && let Ok(output) = std::process::Command::new("gh")
                 .args(["auth", "token"])
                 .output()
-            {
-                let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !token.is_empty() && output.status.success() {
-                    env.push(format!("GH_TOKEN={token}"));
-                }
+        {
+            let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !token.is_empty() && output.status.success() {
+                env.push(format!("GH_TOKEN={token}"));
             }
         }
 
@@ -184,7 +207,7 @@ impl AgentContainer {
 
         let data: Vec<u8> = chunks.into_iter().flat_map(|b| b.to_vec()).collect();
         let mut archive = tar::Archive::new(data.as_slice());
-        for entry in archive.entries()? {
+        if let Some(entry) = archive.entries()?.next() {
             let mut entry = entry?;
             let mut content = String::new();
             std::io::Read::read_to_string(&mut entry, &mut content)?;
@@ -203,10 +226,7 @@ impl AgentContainer {
             .await
             .context("Failed to inspect container")?;
 
-        Ok(info
-            .state
-            .and_then(|s| s.running)
-            .unwrap_or(false))
+        Ok(info.state.and_then(|s| s.running).unwrap_or(false))
     }
 
     /// Stop and remove the container.
@@ -252,7 +272,7 @@ impl AgentContainer {
             }),
         );
 
-        while let Some(result) = stream.next().await {
+        if let Some(result) = stream.next().await {
             let body = result.context("wait_container stream error")?;
             return Ok(body.status_code);
         }
