@@ -1,15 +1,15 @@
 import { useState } from "react";
-import { Plus, Trash2, ChevronRight } from "lucide-react";
-import { Button, Input, Card, CardContent, StatusBadge, cn } from "@clutter/ui";
+import { Plus, ChevronRight } from "lucide-react";
+import { Button, Input, cn } from "@clutter/ui";
 import { STATUS_GROUPS } from "@clutter/types";
-import type { Project, Task } from "@clutter/types";
+import type { Task } from "@clutter/types";
 import { useProjectTasks, useAddProjectTask, useCollapsibleGroups } from "@/hooks/use-projects";
+import { TaskCard } from "@/features/tasks/task-card";
 
 interface ProjectTasksProps {
-  project: Project;
+  projectId: string;
   selectedTaskId: string | null;
   onOpenTask: (task: Task) => void;
-  onDelete: () => void;
 }
 
 function groupColorClass(key: string): string {
@@ -19,9 +19,9 @@ function groupColorClass(key: string): string {
   return "text-muted-foreground";
 }
 
-export function ProjectTasks({ project, selectedTaskId, onOpenTask, onDelete }: ProjectTasksProps) {
-  const tasks = useProjectTasks(project.id);
-  const addTask = useAddProjectTask(project.id);
+export function ProjectTasks({ projectId, selectedTaskId, onOpenTask }: ProjectTasksProps) {
+  const tasks = useProjectTasks(projectId);
+  const addTask = useAddProjectTask(projectId);
   const { collapsed, toggle } = useCollapsibleGroups();
   const [newTaskDesc, setNewTaskDesc] = useState("");
 
@@ -33,35 +33,44 @@ export function ProjectTasks({ project, selectedTaskId, onOpenTask, onDelete }: 
     });
   }
 
+  const counts = {
+    open: tasks.filter((t) => t.status === "open").length,
+    active: tasks.filter((t) => ["claimed", "in_progress"].includes(t.status)).length,
+    done: tasks.filter((t) => t.status === "done").length,
+    failed: tasks.filter((t) => t.status === "failed").length,
+  };
+
   return (
     <div>
-      <div className="flex items-center justify-between mb-2">
-        <h3 className="text-xs uppercase tracking-widest text-muted-foreground">
-          {project.name} — Tasks ({tasks.length})
-        </h3>
-        <Button variant="destructive" size="sm" className="h-7 px-2 text-xs" onClick={onDelete}>
-          <Trash2 className="w-3 h-3 mr-1" />
-          Delete Project
-        </Button>
+      {/* Counts bar */}
+      <div className="flex gap-4 mb-4 text-sm">
+        <span className="text-muted-foreground">{counts.open} open</span>
+        <span className="text-warning">{counts.active} active</span>
+        <span className="text-success">{counts.done} done</span>
+        <span className="text-destructive">{counts.failed} failed</span>
+        <span className="text-muted-foreground ml-auto">{tasks.length} total</span>
       </div>
 
-      <form onSubmit={handleSubmit} className="flex gap-2 mb-3">
+      {/* Add task form */}
+      <form onSubmit={handleSubmit} className="flex gap-2 mb-4">
         <Input
           value={newTaskDesc}
           onChange={(e) => setNewTaskDesc(e.target.value)}
-          placeholder="Add task to this project..."
+          placeholder="Add a task..."
           className="flex-1"
         />
         <Button type="submit" disabled={!newTaskDesc.trim() || addTask.isPending}>
-          <Plus className="w-4 h-4" />
+          <Plus className="w-4 h-4 mr-1" />
+          Add
         </Button>
       </form>
       {addTask.isError && <p className="text-destructive text-sm mb-2">{String(addTask.error)}</p>}
 
+      {/* Grouped task list */}
       {tasks.length === 0 ? (
         <p className="text-muted-foreground text-sm">No tasks in this project yet.</p>
       ) : (
-        <div className="space-y-3">
+        <div className="space-y-4">
           {STATUS_GROUPS.map(({ key, label, statuses }) => {
             const groupTasks = tasks.filter((t) => statuses.includes(t.status));
             if (groupTasks.length === 0) return null;
@@ -76,39 +85,18 @@ export function ProjectTasks({ project, selectedTaskId, onOpenTask, onDelete }: 
                     groupColorClass(key),
                   )}
                 >
-                  <ChevronRight className={cn("w-3 h-3 transition-transform", !isCollapsed && "rotate-90")} />
+                  <ChevronRight className={cn("w-3.5 h-3.5 transition-transform", !isCollapsed && "rotate-90")} />
                   {label} ({groupTasks.length})
                 </button>
                 {!isCollapsed && (
                   <div className="space-y-2">
                     {groupTasks.map((t, i) => (
-                      <Card
+                      <TaskCard
                         key={t.id ?? i}
-                        className={cn(
-                          "cursor-pointer hover:border-primary/50 transition-colors",
-                          selectedTaskId === t.id && "border-primary",
-                        )}
+                        task={t}
+                        selected={selectedTaskId === t.id}
                         onClick={() => onOpenTask(t)}
-                      >
-                        <CardContent className="p-3">
-                          <div className="flex justify-between items-center mb-1">
-                            <StatusBadge status={t.status} />
-                            {t.claimed_by && <span className="text-xs text-muted-foreground">{t.claimed_by}</span>}
-                          </div>
-                          <p className="text-sm font-medium break-words">{t.description}</p>
-                          {t.pr_url && (
-                            <a
-                              href={t.pr_url}
-                              target="_blank"
-                              rel="noreferrer"
-                              onClick={(e) => e.stopPropagation()}
-                              className="text-xs text-success hover:underline mt-1 block"
-                            >
-                              PR link
-                            </a>
-                          )}
-                        </CardContent>
-                      </Card>
+                      />
                     ))}
                   </div>
                 )}

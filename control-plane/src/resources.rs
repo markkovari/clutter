@@ -35,6 +35,16 @@ pub struct MetricsSnapshot {
     pub agents: Vec<AgentMetrics>,
 }
 
+/// Which backend to collect per-agent metrics from.
+pub enum MetricsBackend {
+    /// Collect from Docker container stats.
+    Docker(bollard::Docker),
+    /// Collect from Kubernetes metrics API (node + pod metrics).
+    Kubernetes(kube::Client),
+    /// No per-agent metrics — system metrics only.
+    None,
+}
+
 /// Shared resource monitor that collects system + per-agent metrics.
 #[derive(Clone)]
 pub struct ResourceMonitor {
@@ -89,6 +99,132 @@ impl ResourceMonitor {
             memory_usage_pct: mem_pct,
             timestamp: chrono::Utc::now().to_rfc3339(),
         });
+    }
+
+    /// Replace system metrics with K8s node-level metrics.
+    async fn refresh_k8s_system(&self, client: &kube::Client) {
+        let request = match http::Request::get("/apis/metrics.k8s.io/v1beta1/nodes")
+            .body(vec![])
+        {
+            Ok(r) => r,
+            Err(_) => {
+                self.refresh_system().await;
+                return;
+            }
+        };
+
+        match client.request_text(request).await {
+            Ok(text) => {
+                if let Ok(parsed) = serde_json::from_str::<K8sNodeMetricsList>(&text) {
+                    self.apply_k8s_node_metrics(&parsed).await;
+                }
+            }
+            Err(e) => {
+                debug!("Failed to fetch K8s node metrics: {e}");
+                // Fall back to local sysinfo
+                self.refresh_system().await;
+            }
+        }
+    }
+
+    async fn apply_k8s_node_metrics(&self, metrics: &K8sNodeMetricsList) {
+        let mut state = self.inner.write().await;
+
+        // Aggregate across all nodes
+        let mut total_cpu_nano: u64 = 0;
+        let mut total_memory_bytes: u64 = 0;
+
+        for node in &metrics.items {
+            total_cpu_nano += parse_k8s_cpu(&node.usage.cpu);
+            total_memory_bytes += parse_k8s_memory(&node.usage.memory);
+        }
+
+        // Get allocatable from node status for percentages (fall back to sysinfo)
+        state.sys.refresh_memory();
+        let mem_total = state.sys.total_memory() / (1024 * 1024);
+        let mem_used = total_memory_bytes / (1024 * 1024);
+        // CPU: nanocores → percentage (normalize per 1 core = 1_000_000_000 nanocores)
+        // Use number of CPUs from sysinfo for percentage calculation
+        state.sys.refresh_cpu_usage();
+        let num_cpus = state.sys.cpus().len().max(1) as f32;
+        let cpu_pct = (total_cpu_nano as f32 / (num_cpus * 1_000_000_000.0)) * 100.0;
+
+        let mem_pct = if mem_total > 0 {
+            (mem_used as f32 / mem_total as f32) * 100.0
+        } else {
+            0.0
+        };
+
+        state.latest_system = Some(SystemMetrics {
+            cpu_usage_pct: cpu_pct.min(100.0),
+            memory_used_mb: mem_used,
+            memory_total_mb: mem_total,
+            memory_usage_pct: mem_pct,
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        });
+    }
+
+    /// Collect per-agent metrics from K8s pod metrics.
+    async fn collect_k8s_agent_stats(&self, client: &kube::Client) {
+        // Query pod metrics across all namespaces with agent label
+        let url = "/apis/metrics.k8s.io/v1beta1/pods?labelSelector=app.kubernetes.io/part-of=clutter";
+        let request = match http::Request::get(url).body(vec![]) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+
+        match client.request_text(request).await {
+            Ok(text) => {
+                if let Ok(parsed) = serde_json::from_str::<K8sPodMetricsList>(&text) {
+                    let mut state = self.inner.write().await;
+                    // Clear stale agents — rebuild from current pod list
+                    let mut seen = std::collections::HashSet::new();
+
+                    for pod in &parsed.items {
+                        let pod_name = pod
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.name.as_deref())
+                            .unwrap_or("unknown");
+
+                        // Extract agent ID from pod name or labels
+                        let agent_id = pod_name
+                            .strip_prefix("clutter-agent-")
+                            .or_else(|| pod_name.strip_prefix("clutter-"))
+                            .unwrap_or(pod_name)
+                            .to_string();
+
+                        let mut cpu_nano: u64 = 0;
+                        let mut mem_bytes: u64 = 0;
+
+                        for container in &pod.containers {
+                            cpu_nano += parse_k8s_cpu(&container.usage.cpu);
+                            mem_bytes += parse_k8s_memory(&container.usage.memory);
+                        }
+
+                        let cpu_pct = (cpu_nano as f32 / 1_000_000_000.0) * 100.0;
+                        let memory_mb = mem_bytes / (1024 * 1024);
+
+                        seen.insert(agent_id.clone());
+                        state.latest_agents.insert(
+                            agent_id.clone(),
+                            AgentMetrics {
+                                agent_id,
+                                cpu_usage_pct: cpu_pct,
+                                memory_used_mb: memory_mb,
+                                timestamp: chrono::Utc::now().to_rfc3339(),
+                            },
+                        );
+                    }
+
+                    // Remove agents that no longer have pods
+                    state.latest_agents.retain(|k, _| seen.contains(k));
+                }
+            }
+            Err(e) => {
+                debug!("Failed to fetch K8s pod metrics: {e}");
+            }
+        }
     }
 
     /// Update per-agent metrics (called from Docker stats or similar).
@@ -180,18 +316,26 @@ impl ResourceMonitor {
         &self,
         interval: Duration,
         broadcaster: Broadcaster,
-        docker: Option<bollard::Docker>,
+        backend: MetricsBackend,
     ) {
         let monitor = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);
             loop {
                 tick.tick().await;
-                monitor.refresh_system().await;
 
-                // Collect Docker container stats for active agents
-                if let Some(ref docker) = docker {
-                    collect_docker_stats(docker, &monitor).await;
+                match &backend {
+                    MetricsBackend::Docker(docker) => {
+                        monitor.refresh_system().await;
+                        collect_docker_stats(docker, &monitor).await;
+                    }
+                    MetricsBackend::Kubernetes(client) => {
+                        monitor.refresh_k8s_system(client).await;
+                        monitor.collect_k8s_agent_stats(client).await;
+                    }
+                    MetricsBackend::None => {
+                        monitor.refresh_system().await;
+                    }
                 }
 
                 // Broadcast to dashboard
@@ -217,6 +361,81 @@ impl ResourceMonitor {
         });
     }
 }
+
+// ── K8s metrics API types ────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+struct K8sNodeMetricsList {
+    items: Vec<K8sNodeMetrics>,
+}
+
+#[derive(Debug, Deserialize)]
+struct K8sNodeMetrics {
+    usage: K8sResourceUsage,
+}
+
+#[derive(Debug, Deserialize)]
+struct K8sPodMetricsList {
+    items: Vec<K8sPodMetrics>,
+}
+
+#[derive(Debug, Deserialize)]
+struct K8sPodMetrics {
+    metadata: Option<K8sObjectMeta>,
+    containers: Vec<K8sContainerMetrics>,
+}
+
+#[derive(Debug, Deserialize)]
+struct K8sObjectMeta {
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct K8sContainerMetrics {
+    usage: K8sResourceUsage,
+}
+
+#[derive(Debug, Deserialize)]
+struct K8sResourceUsage {
+    cpu: String,
+    memory: String,
+}
+
+/// Parse K8s CPU quantity (e.g., "250m", "1", "100n") → nanocores.
+fn parse_k8s_cpu(s: &str) -> u64 {
+    if let Some(millis) = s.strip_suffix('m') {
+        millis.parse::<u64>().unwrap_or(0) * 1_000_000
+    } else if let Some(nanos) = s.strip_suffix('n') {
+        nanos.parse::<u64>().unwrap_or(0)
+    } else if let Some(micros) = s.strip_suffix('u') {
+        micros.parse::<u64>().unwrap_or(0) * 1_000
+    } else {
+        // Whole cores
+        s.parse::<u64>().unwrap_or(0) * 1_000_000_000
+    }
+}
+
+/// Parse K8s memory quantity (e.g., "512Mi", "1Gi", "1024Ki") → bytes.
+fn parse_k8s_memory(s: &str) -> u64 {
+    if let Some(gi) = s.strip_suffix("Gi") {
+        gi.parse::<u64>().unwrap_or(0) * 1024 * 1024 * 1024
+    } else if let Some(mi) = s.strip_suffix("Mi") {
+        mi.parse::<u64>().unwrap_or(0) * 1024 * 1024
+    } else if let Some(ki) = s.strip_suffix("Ki") {
+        ki.parse::<u64>().unwrap_or(0) * 1024
+    } else if let Some(g) = s.strip_suffix('G') {
+        g.parse::<u64>().unwrap_or(0) * 1_000_000_000
+    } else if let Some(m) = s.strip_suffix('M') {
+        m.parse::<u64>().unwrap_or(0) * 1_000_000
+    } else if let Some(k) = s.strip_suffix('K') {
+        k.parse::<u64>().unwrap_or(0) * 1_000
+    } else {
+        // Plain bytes
+        s.parse::<u64>().unwrap_or(0)
+    }
+}
+
+// ── Docker metrics ───────────────────────────────────────────────────────────
 
 /// Fibonacci-style backoff: 1, 2, 3, 5, 8, 13, 21, ...
 fn fib_backoff(n: u32) -> u64 {
@@ -315,6 +534,22 @@ mod tests {
         assert_eq!(fib_backoff(5), 8);
         assert_eq!(fib_backoff(6), 13);
         assert_eq!(fib_backoff(7), 21);
+    }
+
+    #[test]
+    fn test_parse_k8s_cpu() {
+        assert_eq!(parse_k8s_cpu("250m"), 250_000_000);
+        assert_eq!(parse_k8s_cpu("1"), 1_000_000_000);
+        assert_eq!(parse_k8s_cpu("100n"), 100);
+        assert_eq!(parse_k8s_cpu("500u"), 500_000);
+    }
+
+    #[test]
+    fn test_parse_k8s_memory() {
+        assert_eq!(parse_k8s_memory("512Mi"), 512 * 1024 * 1024);
+        assert_eq!(parse_k8s_memory("1Gi"), 1024 * 1024 * 1024);
+        assert_eq!(parse_k8s_memory("1024Ki"), 1024 * 1024);
+        assert_eq!(parse_k8s_memory("1000000"), 1_000_000);
     }
 
     #[tokio::test]

@@ -5,18 +5,16 @@ import type { Task, PipelineEvent } from "@clutter/types";
 
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useRealtime } from "@/hooks/use-realtime";
-import { useTasks, useAddTask, useFailures } from "@/hooks/use-tasks";
-import { useCollapsibleGroups } from "@/hooks/use-projects";
+import { useFailures } from "@/hooks/use-tasks";
 import { api } from "@/api/client";
 
 import { DashboardHeader } from "./dashboard-header";
 import { MobileNav, type MobileView } from "./mobile-nav";
 
-import { SummaryCards } from "@/features/tasks/summary-cards";
-import { TaskList } from "@/features/tasks/task-list";
+import { ProjectSwitcher } from "@/features/projects/project-switcher";
+import { ProjectTasks } from "@/features/projects/project-tasks";
 import { TaskDetail } from "@/features/tasks/task-detail";
 import { AgentPanel } from "@/features/agents/agent-panel";
-import { ProjectPanel } from "@/features/projects/project-panel";
 import { KnowledgeSearch } from "@/features/knowledge/knowledge-search";
 import { ResourceMonitor } from "@/features/resources/resource-monitor";
 import { FailureList } from "@/features/failures/failure-list";
@@ -24,9 +22,10 @@ import { FailureList } from "@/features/failures/failure-list";
 export function DashboardLayout() {
   const isMobile = useIsMobile();
   const qc = useQueryClient();
-  const [mobileView, setMobileView] = useState<MobileView>("projects");
+  const [mobileView, setMobileView] = useState<MobileView>("tasks");
 
-  // ── Task selection state ──────────────────────────────────────────────
+  // ── Project & task selection ────────────────────────────────────────
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
   const [taskEvents, setTaskEvents] = useState<PipelineEvent[]>([]);
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
@@ -53,12 +52,7 @@ export function DashboardLayout() {
     },
   });
 
-  // ── Server state ──────────────────────────────────────────────────────
-  const { tasks, isLoading, counts } = useTasks();
   const failures = useFailures();
-  const { collapsed: taskCollapsed, toggle: toggleTaskGroup } = useCollapsibleGroups();
-
-  const addTask = useAddTask();
 
   // ── Handlers ──────────────────────────────────────────────────────────
   const openTask = useCallback(async (task: Task) => {
@@ -71,13 +65,6 @@ export function DashboardLayout() {
       }
     }
   }, []);
-
-  const handleAddTask = useCallback(
-    (description: string, repoUrl?: string) => {
-      addTask.mutate({ description, repoUrl });
-    },
-    [addTask],
-  );
 
   const handleKillAgent = useCallback(
     async (agentId: string) => {
@@ -96,43 +83,35 @@ export function DashboardLayout() {
     <div className={cn("max-w-7xl mx-auto min-h-dvh", isMobile ? "p-3 pb-20" : "p-6")}>
       <DashboardHeader
         wsStatus={realtime.wsStatus}
-        isLoading={isLoading}
+        isLoading={false}
         isMobile={isMobile}
         onRefresh={() => qc.invalidateQueries()}
       />
 
-      <SummaryCards counts={counts} />
-
-      {!isMobile && (
-        <div className="mb-8">
-          <ResourceMonitor metrics={realtime.resourceMetrics} isMobile={isMobile} />
-        </div>
-      )}
+      {/* Project switcher — always visible */}
+      <ProjectSwitcher
+        selectedProjectId={selectedProjectId}
+        onSelectProject={setSelectedProjectId}
+      />
 
       {isMobile ? (
         <>
           <MobileNav
             activeView={mobileView}
-            taskCount={tasks.length}
             agentCount={realtime.agents.length}
             failureCount={failures.length}
             onChangeView={setMobileView}
           />
 
-          {mobileView === "projects" && (
-            <ProjectPanel onOpenTask={openTask} selectedTaskId={selectedTask?.id ?? null} />
-          )}
-          {mobileView === "tasks" && (
-            <TaskList
-              tasks={tasks}
+          {mobileView === "tasks" && selectedProjectId && (
+            <ProjectTasks
+              projectId={selectedProjectId}
               selectedTaskId={selectedTask?.id ?? null}
-              collapsedGroups={taskCollapsed}
-              onToggleGroup={toggleTaskGroup}
-              onSelectTask={openTask}
-              onAddTask={handleAddTask}
-              addTaskPending={addTask.isPending}
-              addTaskError={addTask.isError ? String(addTask.error) : null}
+              onOpenTask={openTask}
             />
+          )}
+          {mobileView === "tasks" && !selectedProjectId && (
+            <p className="text-muted-foreground text-sm text-center py-8">Select a project above to view tasks.</p>
           )}
           {mobileView === "agents" && (
             <AgentPanel
@@ -154,29 +133,35 @@ export function DashboardLayout() {
         </>
       ) : (
         <>
-          <div className="grid grid-cols-3 gap-6 mb-8">
-            <ProjectPanel onOpenTask={openTask} selectedTaskId={selectedTask?.id ?? null} />
-            <TaskList
-              tasks={tasks}
-              selectedTaskId={selectedTask?.id ?? null}
-              collapsedGroups={taskCollapsed}
-              onToggleGroup={toggleTaskGroup}
-              onSelectTask={openTask}
-              onAddTask={handleAddTask}
-              addTaskPending={addTask.isPending}
-              addTaskError={addTask.isError ? String(addTask.error) : null}
-            />
-            <AgentPanel
-              agents={realtime.agents}
-              agentStatuses={realtime.agentStatuses}
-              convByAgent={realtime.convByAgent}
-              selectedAgent={selectedAgent}
-              showConversation={!selectedTask}
-              isMobile={isMobile}
-              onSelectAgent={(id) => setSelectedAgent(id ?? (selectedAgent === id ? null : id))}
-              onKillAgent={handleKillAgent}
-              onClearConversation={realtime.clearAgentConversation}
-            />
+          {/* Desktop: two columns — project tasks | agents */}
+          {selectedProjectId ? (
+            <div className="grid grid-cols-[1fr_340px] gap-6 mb-8">
+              <ProjectTasks
+                projectId={selectedProjectId}
+                selectedTaskId={selectedTask?.id ?? null}
+                onOpenTask={openTask}
+              />
+              <AgentPanel
+                agents={realtime.agents}
+                agentStatuses={realtime.agentStatuses}
+                convByAgent={realtime.convByAgent}
+                selectedAgent={selectedAgent}
+                showConversation={!selectedTask}
+                isMobile={isMobile}
+                onSelectAgent={(id) => setSelectedAgent(id ?? (selectedAgent === id ? null : id))}
+                onKillAgent={handleKillAgent}
+                onClearConversation={realtime.clearAgentConversation}
+              />
+            </div>
+          ) : (
+            <div className="text-center py-12">
+              <p className="text-muted-foreground text-lg">Select a project above to view its tasks.</p>
+            </div>
+          )}
+
+          {/* Bottom row: resources, knowledge, failures */}
+          <div className="mb-8">
+            <ResourceMonitor metrics={realtime.resourceMetrics} isMobile={isMobile} />
           </div>
 
           <div className="grid grid-cols-2 gap-6 mb-8">
@@ -199,6 +184,7 @@ export function DashboardLayout() {
           }}
           onUpdated={() => {
             qc.invalidateQueries({ queryKey: ["tasks"] });
+            qc.invalidateQueries({ queryKey: ["project-tasks"] });
             if (selectedTask.id)
               api.tasks.events(selectedTask.id).then(setTaskEvents).catch(() => {});
           }}
@@ -206,6 +192,7 @@ export function DashboardLayout() {
             setSelectedTask(null);
             setTaskEvents([]);
             qc.invalidateQueries({ queryKey: ["tasks"] });
+            qc.invalidateQueries({ queryKey: ["project-tasks"] });
           }}
         />
       )}
