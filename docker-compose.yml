@@ -48,8 +48,8 @@ services:
 
   agent-image:
     build:
-      context: ./agent-image
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: agent-image/Dockerfile
     image: clutter-agent:latest
     profiles: ["build"]  # only built on demand: docker compose --profile build build
 

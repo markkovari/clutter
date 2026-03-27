@@ -1,9 +1,25 @@
+# ── Build agent-runner binary ──────────────────────────────────────────────────
+FROM rust:1.82-slim AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+
+# Copy workspace root files
+COPY Cargo.toml Cargo.lock ./
+
+# Copy only the agent-runner crate (and a stub for control-plane so the workspace resolves)
+COPY agent-runner/ agent-runner/
+RUN mkdir -p control-plane/src && echo 'fn main() {}' > control-plane/src/main.rs
+COPY control-plane/Cargo.toml control-plane/Cargo.toml
+
+RUN cargo build --release -p clutter-agent-runner
+
+# ── Runtime image ─────────────────────────────────────────────────────────────
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
-# Auth provided via host mounts — no secrets baked in:
-#   ~/.claude        → Claude Code session
-#   ~/.config/gh     → GitHub CLI session (gh auth)
 
 # Base tooling
 RUN apt-get update && apt-get install -y \
@@ -15,18 +31,18 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-# Rust toolchain
+# Rust toolchain (needed by claude for some operations)
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 ENV PATH="/root/.cargo/bin:${PATH}"
 
-# Docker CLI + Compose plugin (uses host Docker socket — no DinD needed)
+# Docker CLI + Compose plugin
 RUN curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /usr/share/keyrings/docker.gpg \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu noble stable" \
        > /etc/apt/sources.list.d/docker.list \
     && apt-get update && apt-get install -y docker-ce-cli docker-compose-plugin \
     && rm -rf /var/lib/apt/lists/*
 
-# kubectl — pin version to avoid flaky stable.txt lookups
+# kubectl
 RUN ARCH=$(dpkg --print-architecture) \
     && curl -fsSL "https://dl.k8s.io/release/v1.30.3/bin/linux/${ARCH}/kubectl" \
        -o /usr/local/bin/kubectl \
@@ -54,24 +70,25 @@ RUN ARCH=$(dpkg --print-architecture) \
     && mv /tmp/nats/nats-*/nats /usr/local/bin/nats \
     && rm -rf /tmp/nats /tmp/nats.zip
 
-# Claude CLI (claude-code)
+# Claude CLI
 RUN npm install -g @anthropic-ai/claude-code
 
-# Git config for commits.
-# Rewrite https://github.com/ → git@github.com: so all git operations
-# use the mounted SSH key — no tokens or credentials needed at runtime.
+# Git config
 RUN git config --global user.email "agent@clutter.local" \
     && git config --global user.name "Clutter Agent" \
     && git config --global url."git@github.com:".insteadOf "https://github.com/" \
     && git config --global core.sshCommand "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
 
-# gh CLI: use SSH for git operations so it also uses the mounted key.
 RUN gh config set git_protocol ssh --host github.com 2>/dev/null || true
 
 RUN mkdir -p /workspace /charts
 WORKDIR /workspace
 
-COPY agent-runner.sh /usr/local/bin/agent-runner
-RUN chmod +x /usr/local/bin/agent-runner
+# Copy the Rust binary
+COPY --from=builder /build/target/release/agent-runner /usr/local/bin/agent-runner
+
+# Keep bash script as fallback
+COPY agent-runner.sh /usr/local/bin/agent-runner-sh
+RUN chmod +x /usr/local/bin/agent-runner-sh
 
 ENTRYPOINT ["agent-runner"]
