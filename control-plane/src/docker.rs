@@ -86,14 +86,31 @@ impl AgentContainer {
                 ssh_dir.to_string_lossy()
             ));
 
-            // Generate a container SSH config that rewrites key paths
+            // Generate a container SSH config that rewrites key paths and strips
+            // macOS-only directives that don't exist on Linux.
             let ssh_config_path = std::env::temp_dir().join(format!("clutter-ssh-{name}"));
             if let Ok(host_config) = std::fs::read_to_string(ssh_dir.join("config")) {
                 let home_str = home.to_string_lossy();
-                let container_config = host_config.replace(&*home_str, "/home/agent");
-                // Also fix paths that reference .ssh directly
+                let container_config: String = host_config
+                    .lines()
+                    .filter(|line| {
+                        let trimmed = line.trim().to_lowercase();
+                        // Strip macOS-only directives
+                        !trimmed.starts_with("usekeychain")
+                            && !trimmed.starts_with("addkeystoagent")
+                            // Strip Include directives (referenced paths won't exist in container)
+                            && !trimmed.starts_with("include")
+                            // Strip comment lines that reference host-specific tooling
+                            && !(trimmed.starts_with('#') && trimmed.contains("orbstack"))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let container_config = container_config.replace(&*home_str, "/home/agent");
+                // Rewrite ~/.ssh → /home/agent/.ssh-host (tilde form used in most configs)
+                let container_config = container_config.replace("~/.ssh", "/home/agent/.ssh-host");
+                // Also fix absolute paths that reference .ssh directly
                 let container_config =
-                    container_config.replace("/home/agent/.ssh", "/home/agent/.ssh-host");
+                    container_config.replace("/home/agent/.ssh/", "/home/agent/.ssh-host/");
                 let _ = std::fs::write(&ssh_config_path, container_config);
                 binds.push(format!(
                     "{}:/home/agent/.ssh/config:ro",
