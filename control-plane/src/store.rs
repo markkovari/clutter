@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use surrealdb::engine::any::Any;
 use surrealdb::opt::auth::Root;
 use surrealdb::Surreal;
-use tempfile::TempDir;
 
 use crate::events::PipelineEvent;
 use crate::tasks::{Task, TaskStatus};
@@ -481,6 +480,7 @@ mod tests {
     use super::*;
     use crate::events::EventStatus;
     use chrono::Utc;
+    use tempfile::TempDir;
 
     async fn test_store() -> (EventStore, TempDir) {
         EventStore::connect_temp().await.unwrap()

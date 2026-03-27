@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clutter Dashboard</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --surface: #1a1d27;
+    --border: #2a2d3a;
+    --text: #e2e8f0;
+    --muted: #718096;
+    --green: #48bb78;
+    --red: #fc8181;
+    --yellow: #f6e05e;
+    --blue: #63b3ed;
+    --purple: #b794f4;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: 'Menlo', 'Consolas', monospace; font-size: 13px; }
+  header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 12px 20px; display: flex; align-items: center; gap: 12px; }
+  header h1 { font-size: 16px; font-weight: 600; letter-spacing: 0.05em; }
+  #conn { width: 8px; height: 8px; border-radius: 50%; background: var(--red); flex-shrink: 0; }
+  #conn.live { background: var(--green); }
+  main { display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: auto 1fr; gap: 1px; background: var(--border); height: calc(100vh - 45px); }
+  section { background: var(--bg); overflow: hidden; display: flex; flex-direction: column; }
+  section h2 { padding: 10px 14px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+  .scroll { overflow-y: auto; flex: 1; padding: 8px 0; }
+  /* Tasks */
+  .task { padding: 8px 14px; border-bottom: 1px solid var(--border); display: grid; grid-template-columns: 80px 1fr auto; gap: 6px; align-items: start; }
+  .task:last-child { border-bottom: none; }
+  .task .status { font-size: 11px; padding: 2px 6px; border-radius: 3px; text-align: center; font-weight: 600; }
+  .status-open      { background: #1a365d; color: var(--blue); }
+  .status-claimed   { background: #1a2744; color: var(--purple); }
+  .status-in_progress { background: #2d3748; color: var(--yellow); }
+  .status-done      { background: #1a4731; color: var(--green); }
+  .status-failed    { background: #4a1b1b; color: var(--red); }
+  .task .desc { color: var(--text); line-height: 1.4; }
+  .task .meta { color: var(--muted); font-size: 11px; text-align: right; }
+  .task .meta a { color: var(--blue); text-decoration: none; }
+  .task .meta a:hover { text-decoration: underline; }
+  /* Agents */
+  .agent { padding: 8px 14px; border-bottom: 1px solid var(--border); display: flex; gap: 10px; align-items: center; }
+  .agent:last-child { border-bottom: none; }
+  .agent-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .agent-dot.running { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .agent-dot.idle { background: var(--muted); }
+  .agent-name { color: var(--blue); font-weight: 600; min-width: 80px; }
+  .agent-step { color: var(--muted); flex: 1; }
+  /* Event log */
+  .log-line { padding: 3px 14px; display: flex; gap: 10px; }
+  .log-line .ts { color: var(--muted); flex-shrink: 0; }
+  .log-line .evt { flex: 1; }
+  .evt-task_update  { color: var(--blue); }
+  .evt-agent_status { color: var(--purple); }
+  .evt-conversation { color: var(--text); }
+  .evt-other        { color: var(--muted); }
+  /* Knowledge */
+  .chunk { padding: 8px 14px; border-bottom: 1px solid var(--border); }
+  .chunk:last-child { border-bottom: none; }
+  .chunk .tags { margin-top: 4px; display: flex; gap: 4px; flex-wrap: wrap; }
+  .chunk .tag { background: #1a2744; color: var(--blue); padding: 1px 6px; border-radius: 3px; font-size: 10px; }
+  .chunk .source { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  /* Add task form */
+  .add-form { padding: 10px 14px; border-top: 1px solid var(--border); display: flex; gap: 8px; flex-shrink: 0; }
+  .add-form input { flex: 1; background: var(--surface); border: 1px solid var(--border); color: var(--text); padding: 6px 10px; border-radius: 4px; font-family: inherit; font-size: 13px; outline: none; }
+  .add-form input:focus { border-color: var(--blue); }
+  .add-form button { background: var(--blue); color: #0a0f1e; border: none; padding: 6px 14px; border-radius: 4px; font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .add-form button:hover { background: #90cdf4; }
+  .empty { color: var(--muted); padding: 16px 14px; font-style: italic; }
+  /* Scrollbar */
+  ::-webkit-scrollbar { width: 4px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+</style>
+</head>
+<body>
+<header>
+  <div id="conn"></div>
+  <h1>Clutter</h1>
+  <span id="conn-label" style="color:var(--muted);font-size:11px;">connecting…</span>
+</header>
+<main>
+  <section style="grid-row: 1 / 3;">
+    <h2>Tasks</h2>
+    <div id="tasks" class="scroll"><div class="empty">Loading…</div></div>
+    <div class="add-form">
+      <input id="task-desc" placeholder="New task description…" />
+      <button onclick="addTask()">Add</button>
+    </div>
+  </section>
+  <section>
+    <h2>Agents</h2>
+    <div id="agents" class="scroll"><div class="empty">No agents active</div></div>
+  </section>
+  <section>
+    <h2>Events</h2>
+    <div id="events" class="scroll"></div>
+  </section>
+</main>
+
+<script>
+const BASE = window.location.origin;
+const WS_URL = `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}/ws`;
+
+let tasks = {};
+let agents = {};
+let eventLog = [];
+
+// ── REST helpers ───────────────────────────────────────────────────────────────
+async function fetchTasks() {
+  const res = await fetch(`${BASE}/api/tasks`);
+  const list = await res.json();
+  tasks = {};
+  for (const t of list) tasks[t.id] = t;
+  renderTasks();
+}
+
+async function addTask() {
+  const el = document.getElementById('task-desc');
+  const desc = el.value.trim();
+  if (!desc) return;
+  el.value = '';
+  await fetch(`${BASE}/api/tasks`, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({description: desc}),
+  });
+  fetchTasks();
+}
+
+document.getElementById('task-desc').addEventListener('keydown', e => {
+  if (e.key === 'Enter') addTask();
+});
+
+// ── Renderers ─────────────────────────────────────────────────────────────────
+function renderTasks() {
+  const el = document.getElementById('tasks');
+  const sorted = Object.values(tasks).sort((a, b) => {
+    const order = {in_progress: 0, claimed: 1, open: 2, done: 3, failed: 4};
+    return (order[a.status] ?? 5) - (order[b.status] ?? 5);
+  });
+  if (!sorted.length) { el.innerHTML = '<div class="empty">No tasks yet</div>'; return; }
+  el.innerHTML = sorted.map(t => {
+    const pr = t.pr_url ? `<a href="${t.pr_url}" target="_blank">PR</a>` : '';
+    const branch = t.branch_name ? `<span>${t.branch_name}</span>` : '';
+    return `<div class="task">
+      <span class="status status-${t.status}">${t.status.replace('_',' ')}</span>
+      <span class="desc">${esc(t.description)}</span>
+      <span class="meta">${[branch ? branch.outerHTML || t.branch_name : '', pr].filter(Boolean).join(' ')}</span>
+    </div>`;
+  }).join('');
+}
+
+function renderAgents() {
+  const el = document.getElementById('agents');
+  const list = Object.values(agents);
+  if (!list.length) { el.innerHTML = '<div class="empty">No agents active</div>'; return; }
+  el.innerHTML = list.map(a => `
+    <div class="agent">
+      <div class="agent-dot ${a.status === 'running' || a.status === 'idle' && a.current_step ? 'running' : 'idle'}"></div>
+      <span class="agent-name">${esc(a.agent_id)}</span>
+      <span class="agent-step">${a.current_step ? esc(a.current_step) : a.status}</span>
+    </div>`).join('');
+}
+
+function appendEvent(type, text) {
+  eventLog.unshift({type, text, ts: new Date().toLocaleTimeString()});
+  if (eventLog.length > 200) eventLog.pop();
+  const el = document.getElementById('events');
+  const cls = type === 'task_update' ? 'evt-task_update'
+    : type === 'agent_status' ? 'evt-agent_status'
+    : type === 'conversation_turn' ? 'evt-conversation'
+    : 'evt-other';
+  el.innerHTML = eventLog.map(e =>
+    `<div class="log-line"><span class="ts">${e.ts}</span><span class="evt ${cls}">${esc(e.text)}</span></div>`
+  ).join('');
+}
+
+function esc(s) {
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+// ── WebSocket ──────────────────────────────────────────────────────────────────
+let ws;
+let reconnectDelay = 1000;
+
+function connect() {
+  ws = new WebSocket(WS_URL);
+  ws.onopen = () => {
+    document.getElementById('conn').classList.add('live');
+    document.getElementById('conn-label').textContent = 'live';
+    reconnectDelay = 1000;
+  };
+  ws.onclose = () => {
+    document.getElementById('conn').classList.remove('live');
+    document.getElementById('conn-label').textContent = `reconnecting in ${reconnectDelay/1000}s…`;
+    setTimeout(connect, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+  };
+  ws.onmessage = e => {
+    try {
+      const ev = JSON.parse(e.data);
+      handleEvent(ev);
+    } catch {}
+  };
+}
+
+function handleEvent(ev) {
+  if (ev.task_update) {
+    const u = ev.task_update;
+    if (tasks[u.task_id]) {
+      tasks[u.task_id].status = u.status;
+      if (u.pr_url) tasks[u.task_id].pr_url = u.pr_url;
+      if (u.branch_name) tasks[u.task_id].branch_name = u.branch_name;
+    }
+    renderTasks();
+    appendEvent('task_update', `[task] ${u.task_id.slice(0,8)} → ${u.status}`);
+  } else if (ev.agent_status) {
+    const a = ev.agent_status;
+    agents[a.agent_id] = a;
+    if (a.status === 'idle' && !a.current_step) delete agents[a.agent_id];
+    renderAgents();
+    appendEvent('agent_status', `[${a.agent_id}] ${a.status}${a.current_step ? ' ' + a.current_step : ''}`);
+  } else if (ev.conversation_turn) {
+    const c = ev.conversation_turn;
+    appendEvent('conversation_turn', `[${c.agent_id}/${c.role}] ${c.content.slice(0,120)}`);
+  } else if (ev.pipeline_event) {
+    const p = ev.pipeline_event;
+    appendEvent('other', `[${p.agent_id}] ${p.stage} ${p.status}`);
+  }
+}
+
+// ── Init ───────────────────────────────────────────────────────────────────────
+fetchTasks();
+connect();
+// Refresh tasks every 30s in case we missed a WS event
+setInterval(fetchTasks, 30000);
+</script>
+</body>
+</html>

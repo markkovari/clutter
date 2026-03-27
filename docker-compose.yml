@@ -7,6 +7,7 @@ services:
       - "8222:8222"  # monitoring
     volumes:
       - nats-data:/data
+    restart: unless-stopped
 
   surrealdb:
     image: surrealdb/surrealdb:v2
@@ -15,6 +16,35 @@ services:
       - "8000:8000"
     volumes:
       - surreal-data:/data
+    restart: unless-stopped
+
+  control-plane:
+    build:
+      context: ./control-plane
+      dockerfile: Dockerfile
+    ports:
+      - "3001:3001"
+    environment:
+      SURREAL_URL: ws://surrealdb:8000
+      SURREAL_USER: root
+      SURREAL_PASS: root
+      NATS_URL: nats://nats:4222
+      AGENT_POOL_SIZE: ${AGENT_POOL_SIZE:-0}
+      AGENT_IMAGE: ${AGENT_IMAGE:-clutter-agent:latest}
+      AGENT_BACKEND: ${AGENT_BACKEND:-docker}
+      DEFAULT_REPO_URL: ${DEFAULT_REPO_URL:-}
+      TASK_TIMEOUT_MINS: ${TASK_TIMEOUT_MINS:-60}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      # Docker socket — needed when AGENT_BACKEND=docker
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Propagate host credentials into agent containers
+      - ${HOME}/.claude:/root/.claude:ro
+      - ${HOME}/.ssh:/root/.ssh:ro
+    depends_on:
+      - surrealdb
+      - nats
+    restart: unless-stopped
 
 volumes:
   nats-data:

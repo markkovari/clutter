@@ -7,13 +7,13 @@ use axum::{
     },
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::{get, patch, post},
+    routing::{get, post},
     Router,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
-use tower_http::cors::CorsLayer;
+use tower_http::{cors::CorsLayer, services::ServeDir};
 use tracing::info;
 
 use crate::broadcast::{Broadcaster, WsEvent};
@@ -40,6 +40,15 @@ pub fn build_router_with_nats(
 ) -> Router {
     let state = AppState { store, broadcaster, nats_url };
 
+    // Serve static files from ./static if the directory exists, falling back
+    // gracefully when running from the repo root during development.
+    let static_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("../static")))
+        .unwrap_or_else(|| std::path::PathBuf::from("static"));
+    let fallback_dir = std::path::PathBuf::from("control-plane/static");
+    let serve_dir = if static_dir.exists() { static_dir } else { fallback_dir };
+
     Router::new()
         .route("/ws", get(ws_handler))
         .route("/api/tasks", get(list_tasks).post(create_task))
@@ -52,6 +61,7 @@ pub fn build_router_with_nats(
         .route("/api/knowledge/search", get(search_knowledge))
         .route("/api/conversation", post(ingest_conversation))
         .route("/api/health", get(health))
+        .nest_service("/", ServeDir::new(serve_dir))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
