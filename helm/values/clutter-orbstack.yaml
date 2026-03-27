@@ -1,0 +1,23 @@
+# OrbStack local K8s overrides — no persistent storage, no ingress needed
+# Deploy: helm upgrade --install clutter ./helm/clutter -f helm/values/clutter-orbstack.yaml
+
+surrealdb:
+  storage:
+    backend: memory   # ephemeral — data resets on pod restart
+    # no PVC needed in dev
+
+nats:
+  enabled: true
+
+embedder:
+  enabled: true
+  embeddingBackend: ollama
+  # Assumes `ollama` is running on the host; OrbStack maps host.docker.internal
+  ollamaUrl: "http://host.docker.internal:11434"
+
+ingress:
+  enabled: false
+
+# Port-forward for local access:
+#   kubectl port-forward svc/clutter-control-plane 3001:80
+#   kubectl port-forward svc/clutter-dashboard     8080:80

@@ -1,0 +1,103 @@
+{{- if .Values.surrealdb.enabled }}
+# ── SurrealDB StatefulSet ─────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "clutter.fullname" . }}-surrealdb
+  namespace: {{ .Values.namespaceOverride | default .Release.Namespace }}
+  labels:
+    {{- include "clutter.labels" . | nindent 4 }}
+    app.kubernetes.io/component: surrealdb
+spec:
+  serviceName: {{ include "clutter.fullname" . }}-surrealdb
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "clutter.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: surrealdb
+  template:
+    metadata:
+      labels:
+        {{- include "clutter.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: surrealdb
+    spec:
+      containers:
+        - name: surrealdb
+          image: "{{ .Values.surrealdb.image.repository }}:{{ .Values.surrealdb.image.tag }}"
+          imagePullPolicy: {{ .Values.surrealdb.image.pullPolicy }}
+          args:
+            - start
+            {{- if eq .Values.surrealdb.storage.backend "rocksdb" }}
+            - rocksdb://data/surreal.db
+            {{- else }}
+            - memory
+            {{- end }}
+            - --user=$(SURREAL_USER)
+            - --pass=$(SURREAL_PASS)
+            - --bind=0.0.0.0:8000
+          env:
+            - name: SURREAL_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "clutter.fullname" . }}-secrets
+                  key: SURREAL_USER
+            - name: SURREAL_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "clutter.fullname" . }}-secrets
+                  key: SURREAL_PASS
+          ports:
+            - name: ws
+              containerPort: 8000
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: ws
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: ws
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.surrealdb.resources | nindent 12 }}
+          {{- if eq .Values.surrealdb.storage.backend "rocksdb" }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          {{- end }}
+  {{- if eq .Values.surrealdb.storage.backend "rocksdb" }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.surrealdb.storage.storageClass }}
+        storageClassName: {{ .Values.surrealdb.storage.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.surrealdb.storage.size }}
+  {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "clutter.fullname" . }}-surrealdb
+  namespace: {{ .Values.namespaceOverride | default .Release.Namespace }}
+  labels:
+    {{- include "clutter.labels" . | nindent 4 }}
+    app.kubernetes.io/component: surrealdb
+spec:
+  type: ClusterIP
+  clusterIP: None  # headless for StatefulSet DNS
+  selector:
+    {{- include "clutter.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: surrealdb
+  ports:
+    - name: ws
+      port: 8000
+      targetPort: ws
+{{- end }}

@@ -1,0 +1,12 @@
+apiVersion: v2
+name: clutter
+description: Clutter parallel agent orchestration control plane
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+
+dependencies:
+  - name: nats
+    version: "1.2.4"
+    repository: "https://nats-io.github.io/k8s/helm/charts"
+    condition: nats.enabled

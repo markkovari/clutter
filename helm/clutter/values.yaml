@@ -1,0 +1,108 @@
+# ── Control plane ─────────────────────────────────────────────────────────────
+controlPlane:
+  image:
+    repository: clutter-control-plane
+    tag: latest
+    pullPolicy: IfNotPresent
+  replicas: 1
+  port: 3001
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "512Mi"
+  env: {}
+    # Extra env vars injected verbatim, e.g.:
+    # ANTHROPIC_API_KEY: "sk-..."
+    # GIT_TOKEN: "ghp_..."
+
+# ── SurrealDB ─────────────────────────────────────────────────────────────────
+surrealdb:
+  enabled: true
+  image:
+    repository: surrealdb/surrealdb
+    tag: v2.3.3
+    pullPolicy: IfNotPresent
+  user: root
+  # Set password via --set surrealdb.password=... or a sealed secret
+  password: root
+  storage:
+    # rocksdb persists to a PVC; use "memory" for ephemeral dev
+    backend: rocksdb
+    size: 5Gi
+    storageClass: ""  # leave blank to use cluster default
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "256Mi"
+    limits:
+      cpu: "500m"
+      memory: "1Gi"
+
+# ── NATS (via subchart) ────────────────────────────────────────────────────────
+nats:
+  enabled: true
+  # Values forwarded to the NATS subchart
+  nats:
+    jetstream:
+      enabled: true
+      memStorage:
+        enabled: true
+        size: 256Mi
+
+# ── Embedder ──────────────────────────────────────────────────────────────────
+embedder:
+  enabled: true
+  image:
+    repository: clutter-embedder
+    tag: latest
+    pullPolicy: IfNotPresent
+  replicas: 1
+  embeddingBackend: ollama   # ollama | openai
+  ollamaUrl: "http://ollama:11434"
+  chunkSize: 512
+  chunkOverlap: 64
+  env: {}
+    # OPENAI_API_KEY: "sk-..."
+  resources:
+    requests:
+      cpu: "50m"
+      memory: "64Mi"
+    limits:
+      cpu: "200m"
+      memory: "256Mi"
+
+# ── Dashboard (Vite static build served via nginx) ────────────────────────────
+dashboard:
+  enabled: true
+  image:
+    repository: clutter-dashboard
+    tag: latest
+    pullPolicy: IfNotPresent
+  replicas: 1
+  resources:
+    requests:
+      cpu: "25m"
+      memory: "32Mi"
+    limits:
+      cpu: "100m"
+      memory: "128Mi"
+
+# ── Ingress ───────────────────────────────────────────────────────────────────
+ingress:
+  enabled: false
+  className: nginx
+  host: clutter.local
+  tls: false
+  tlsSecret: ""
+
+# ── Service accounts / RBAC ───────────────────────────────────────────────────
+serviceAccount:
+  create: true
+  name: ""
+
+# ── Namespace ─────────────────────────────────────────────────────────────────
+# Override with --set namespaceOverride=clutter-system
+namespaceOverride: ""

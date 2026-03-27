@@ -1,0 +1,55 @@
+{{- if .Values.embedder.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "clutter.fullname" . }}-embedder
+  namespace: {{ .Values.namespaceOverride | default .Release.Namespace }}
+  labels:
+    {{- include "clutter.labels" . | nindent 4 }}
+    app.kubernetes.io/component: embedder
+spec:
+  replicas: {{ .Values.embedder.replicas }}
+  selector:
+    matchLabels:
+      {{- include "clutter.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: embedder
+  template:
+    metadata:
+      labels:
+        {{- include "clutter.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: embedder
+    spec:
+      containers:
+        - name: embedder
+          image: "{{ .Values.embedder.image.repository }}:{{ .Values.embedder.image.tag }}"
+          imagePullPolicy: {{ .Values.embedder.image.pullPolicy }}
+          env:
+            - name: NATS_URL
+              value: {{ include "clutter.natsUrl" . | quote }}
+            - name: SURREAL_URL
+              value: {{ include "clutter.surrealUrl" . | quote }}
+            - name: SURREAL_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "clutter.fullname" . }}-secrets
+                  key: SURREAL_USER
+            - name: SURREAL_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "clutter.fullname" . }}-secrets
+                  key: SURREAL_PASS
+            - name: EMBEDDING_BACKEND
+              value: {{ .Values.embedder.embeddingBackend | quote }}
+            - name: OLLAMA_URL
+              value: {{ .Values.embedder.ollamaUrl | quote }}
+            - name: CHUNK_SIZE
+              value: {{ .Values.embedder.chunkSize | quote }}
+            - name: CHUNK_OVERLAP
+              value: {{ .Values.embedder.chunkOverlap | quote }}
+            {{- range $k, $v := .Values.embedder.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.embedder.resources | nindent 12 }}
+{{- end }}

@@ -1,0 +1,35 @@
+# Production / EKS overrides
+# Deploy: helm upgrade --install clutter ./helm/clutter \
+#           -f helm/values/clutter-production.yaml \
+#           --set surrealdb.password=$SURREAL_PASS \
+#           --set controlPlane.env.ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY
+
+surrealdb:
+  storage:
+    backend: rocksdb
+    size: 20Gi
+    storageClass: gp3   # AWS EBS gp3; adjust for your cloud
+
+embedder:
+  enabled: true
+  embeddingBackend: openai
+  replicas: 2
+
+controlPlane:
+  replicas: 2
+  resources:
+    requests:
+      cpu: "200m"
+      memory: "256Mi"
+    limits:
+      cpu: "1000m"
+      memory: "1Gi"
+
+dashboard:
+  replicas: 2
+
+ingress:
+  enabled: true
+  className: nginx
+  host: clutter.example.com
+  tls: true
