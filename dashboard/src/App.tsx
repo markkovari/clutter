@@ -205,13 +205,84 @@ interface TaskDetailProps {
   events: PipelineEvent[];
   convTurns: ConversationTurn[];
   onClose: () => void;
+  onUpdated: () => void;
+  onDeleted: () => void;
 }
 
-function TaskDetail({ task, events, convTurns, onClose }: TaskDetailProps) {
+function TaskDetail({ task, events, convTurns, onClose, onUpdated, onDeleted }: TaskDetailProps) {
   const convEndRef = useRef<HTMLDivElement | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [editDesc, setEditDesc] = useState(task.description);
+  const [editRepo, setEditRepo] = useState(task.repo_url ?? "");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+
   useEffect(() => {
     convEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [convTurns]);
+
+  // Sync edit fields when task prop changes
+  useEffect(() => {
+    setEditDesc(task.description);
+    setEditRepo(task.repo_url ?? "");
+  }, [task.description, task.repo_url]);
+
+  const canEdit = task.status === "open" || task.status === "failed" || task.status === "done";
+  const canRequeue = task.status === "failed" || task.status === "done";
+  const canDelete = task.status !== "in_progress" && task.status !== "claimed";
+
+  async function saveEdit() {
+    if (!task.id) return;
+    setBusy(true); setErr("");
+    try {
+      const body: Record<string, unknown> = {};
+      if (editDesc.trim() !== task.description) body.description = editDesc.trim();
+      const repoVal = editRepo.trim();
+      if (repoVal !== (task.repo_url ?? "")) {
+        body.repo_url = repoVal === "" ? null : repoVal;
+      }
+      if (Object.keys(body).length === 0) { setEditing(false); return; }
+      const res = await fetch(`/api/tasks/${task.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      setEditing(false);
+      onUpdated();
+    } catch (e) { setErr(String(e)); }
+    finally { setBusy(false); }
+  }
+
+  async function handleRequeue() {
+    if (!task.id) return;
+    setBusy(true); setErr("");
+    try {
+      const res = await fetch(`/api/tasks/${task.id}/requeue`, { method: "POST" });
+      if (!res.ok) throw new Error(await res.text());
+      onUpdated();
+    } catch (e) { setErr(String(e)); }
+    finally { setBusy(false); }
+  }
+
+  async function handleDelete() {
+    if (!task.id || !confirm("Delete this task?")) return;
+    setBusy(true); setErr("");
+    try {
+      const res = await fetch(`/api/tasks/${task.id}`, { method: "DELETE" });
+      if (!res.ok && res.status !== 204) throw new Error(await res.text());
+      onDeleted();
+    } catch (e) { setErr(String(e)); }
+    finally { setBusy(false); }
+  }
+
+  const actionBtn = (label: string, onClick: () => void, color = "#21262d", textColor = "#c9d1d9") => (
+    <button onClick={onClick} disabled={busy} style={{
+      background: color, color: textColor, border: "1px solid #30363d",
+      borderRadius: "5px", padding: "4px 10px", cursor: "pointer", fontSize: "12px",
+      opacity: busy ? 0.5 : 1,
+    }}>{label}</button>
+  );
 
   return (
     <div style={{
@@ -229,9 +300,6 @@ function TaskDetail({ task, events, convTurns, onClose }: TaskDetailProps) {
     }}>
       {/* Header */}
       <div style={{
-        display: "flex",
-        justifyContent: "space-between",
-        alignItems: "flex-start",
         padding: "16px 20px",
         borderBottom: "1px solid #21262d",
         position: "sticky",
@@ -239,43 +307,71 @@ function TaskDetail({ task, events, convTurns, onClose }: TaskDetailProps) {
         background: "#0d1117",
         zIndex: 1,
       }}>
-        <div>
-          <div style={{ fontSize: "14px", color: "#f0f6fc", fontWeight: "bold", maxWidth: "380px" }}>
-            {task.description}
-          </div>
-          <div style={{ marginTop: "6px", display: "flex", gap: "8px", flexWrap: "wrap" as const }}>
-            <span style={s.badge(task.status)}>{task.status}</span>
-            {task.claimed_by && (
-              <span style={{ fontSize: "11px", color: "#8b949e" }}>by {task.claimed_by}</span>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            {editing ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                <input
+                  value={editDesc}
+                  onChange={(e) => setEditDesc(e.target.value)}
+                  style={{ ...s.input, width: "100%", boxSizing: "border-box" as const }}
+                  placeholder="Description"
+                />
+                <input
+                  value={editRepo}
+                  onChange={(e) => setEditRepo(e.target.value)}
+                  style={{ ...s.input, width: "100%", boxSizing: "border-box" as const }}
+                  placeholder="Repo URL (leave blank to clear)"
+                />
+                <div style={{ display: "flex", gap: "6px" }}>
+                  {actionBtn("Save", saveEdit, "#238636", "#fff")}
+                  {actionBtn("Cancel", () => setEditing(false))}
+                </div>
+                {err && <div style={s.error}>{err}</div>}
+              </div>
+            ) : (
+              <>
+                <div style={{ fontSize: "14px", color: "#f0f6fc", fontWeight: "bold" }}>
+                  {task.description}
+                </div>
+                <div style={{ marginTop: "6px", display: "flex", gap: "8px", flexWrap: "wrap" as const, alignItems: "center" }}>
+                  <span style={s.badge(task.status)}>{task.status}</span>
+                  {task.claimed_by && (
+                    <span style={{ fontSize: "11px", color: "#8b949e" }}>by {task.claimed_by}</span>
+                  )}
+                  {task.repo_url && (
+                    <a href={task.repo_url} target="_blank" rel="noreferrer"
+                      style={{ fontSize: "11px", color: "#58a6ff" }}>
+                      {task.repo_url.replace("https://github.com/", "")}
+                    </a>
+                  )}
+                </div>
+                {(task.branch_name || task.pr_url) && (
+                  <div style={{ marginTop: "4px", display: "flex", gap: "12px" }}>
+                    {task.branch_name && (
+                      <span style={{ fontSize: "11px", color: "#58a6ff" }}>⎇ {task.branch_name}</span>
+                    )}
+                    {task.pr_url && (
+                      <a href={task.pr_url} target="_blank" rel="noreferrer"
+                        style={{ fontSize: "11px", color: "#3fb950" }}>PR ↗</a>
+                    )}
+                  </div>
+                )}
+                {/* Action buttons */}
+                <div style={{ marginTop: "10px", display: "flex", gap: "6px", flexWrap: "wrap" as const }}>
+                  {canEdit && actionBtn("Edit", () => setEditing(true))}
+                  {canRequeue && actionBtn("Requeue", handleRequeue, "#1a3a5c", "#58a6ff")}
+                  {canDelete && actionBtn("Delete", handleDelete, "#3a1a1a", "#f85149")}
+                </div>
+                {err && <div style={{ ...s.error, marginTop: "4px" }}>{err}</div>}
+              </>
             )}
-            {task.repo_url && (
-              <a href={task.repo_url} target="_blank" rel="noreferrer"
-                style={{ fontSize: "11px", color: "#58a6ff" }}>
-                {task.repo_url.replace("https://github.com/", "")}
-              </a>
-            )}
           </div>
-          {(task.branch_name || task.pr_url) && (
-            <div style={{ marginTop: "6px", display: "flex", gap: "12px" }}>
-              {task.branch_name && (
-                <span style={{ fontSize: "11px", color: "#58a6ff" }}>⎇ {task.branch_name}</span>
-              )}
-              {task.pr_url && (
-                <a href={task.pr_url} target="_blank" rel="noreferrer"
-                  style={{ fontSize: "11px", color: "#3fb950" }}>PR ↗</a>
-              )}
-            </div>
-          )}
+          <button onClick={onClose} style={{
+            background: "none", border: "none", color: "#8b949e",
+            cursor: "pointer", fontSize: "18px", lineHeight: 1, padding: "2px 6px", flexShrink: 0,
+          }}>✕</button>
         </div>
-        <button onClick={onClose} style={{
-          background: "none",
-          border: "none",
-          color: "#8b949e",
-          cursor: "pointer",
-          fontSize: "18px",
-          lineHeight: 1,
-          padding: "2px 6px",
-        }}>✕</button>
       </div>
 
       {/* Pipeline events */}
@@ -286,12 +382,7 @@ function TaskDetail({ task, events, convTurns, onClose }: TaskDetailProps) {
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
             {events.map((ev, i) => (
-              <div key={i} style={{
-                display: "flex",
-                alignItems: "baseline",
-                gap: "8px",
-                fontSize: "12px",
-              }}>
+              <div key={i} style={{ display: "flex", alignItems: "baseline", gap: "8px", fontSize: "12px" }}>
                 <span style={{ color: "#6e7681", flexShrink: 0 }}>
                   {new Date(ev.timestamp).toLocaleTimeString()}
                 </span>
@@ -409,19 +500,23 @@ export default function App() {
       }
       case "task_update": {
         const upd = event;
-        setTasks((prev) =>
-          prev.map((t) =>
-            t.id === upd.task_id
-              ? { ...t, status: upd.status as Task["status"], pr_url: upd.pr_url, branch_name: upd.branch_name }
-              : t
-          )
-        );
-        // Update selected task if it's the one being updated
-        setSelectedTask((prev) =>
-          prev?.id === upd.task_id
-            ? { ...prev, status: upd.status as Task["status"], pr_url: upd.pr_url, branch_name: upd.branch_name }
-            : prev
-        );
+        if (upd.status === "deleted") {
+          setTasks((prev) => prev.filter((t) => t.id !== upd.task_id));
+          setSelectedTask((prev) => prev?.id === upd.task_id ? null : prev);
+        } else {
+          setTasks((prev) =>
+            prev.map((t) =>
+              t.id === upd.task_id
+                ? { ...t, status: upd.status as Task["status"], pr_url: upd.pr_url, branch_name: upd.branch_name }
+                : t
+            )
+          );
+          setSelectedTask((prev) =>
+            prev?.id === upd.task_id
+              ? { ...prev, status: upd.status as Task["status"], pr_url: upd.pr_url, branch_name: upd.branch_name }
+              : prev
+          );
+        }
         break;
       }
       case "agent_status": {
@@ -766,6 +861,15 @@ export default function App() {
           events={taskEvents}
           convTurns={taskConvTurns}
           onClose={() => { setSelectedTask(null); setTaskEvents([]); }}
+          onUpdated={() => {
+            fetchAll();
+            if (selectedTask.id) fetchTaskEvents(selectedTask.id);
+          }}
+          onDeleted={() => {
+            setSelectedTask(null);
+            setTaskEvents([]);
+            fetchAll();
+          }}
         />
       )}
     </div>

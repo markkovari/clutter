@@ -43,7 +43,8 @@ pub fn build_router_with_nats(
     Router::new()
         .route("/ws", get(ws_handler))
         .route("/api/tasks", get(list_tasks).post(create_task))
-        .route("/api/tasks/:id", patch(patch_task))
+        .route("/api/tasks/:id", get(get_task).patch(patch_task).put(update_task).delete(delete_task))
+        .route("/api/tasks/:id/requeue", post(requeue_task))
         .route("/api/tasks/:id/events", get(list_task_events))
         .route("/api/events", get(list_events))
         .route("/api/events/failures", get(list_failures))
@@ -196,6 +197,98 @@ async fn patch_task(
         pr_url: body.pr_url,
         branch_name: body.branch_name,
     });
+
+    Ok(StatusCode::OK)
+}
+
+async fn get_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Task>, (StatusCode, String)> {
+    match state.store.get_task(&id).await {
+        Ok(Some(t)) => Ok(Json(t)),
+        Ok(None) => Err((StatusCode::NOT_FOUND, format!("Task {id} not found"))),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateTaskBody {
+    description: Option<String>,
+    /// Pass null explicitly to clear, omit to leave unchanged
+    repo_url: Option<serde_json::Value>,
+}
+
+async fn update_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateTaskBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    // repo_url: None (field absent) = don't touch; Some(Value::Null) = clear; Some(Value::String) = set
+    let repo_update: Option<Option<&str>> = match &body.repo_url {
+        None => None,
+        Some(serde_json::Value::Null) => Some(None),
+        Some(serde_json::Value::String(s)) => Some(Some(s.as_str())),
+        _ => None,
+    };
+    state
+        .store
+        .update_task(&id, body.description.as_deref(), repo_update)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let _ = state.broadcaster.send(WsEvent::TaskUpdate {
+        task_id: id,
+        status: "updated".into(),
+        pr_url: None,
+        branch_name: None,
+    });
+    Ok(StatusCode::OK)
+}
+
+async fn delete_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    state
+        .store
+        .delete_task(&id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let _ = state.broadcaster.send(WsEvent::TaskUpdate {
+        task_id: id,
+        status: "deleted".into(),
+        pr_url: None,
+        branch_name: None,
+    });
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn requeue_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    state
+        .store
+        .requeue_task(&id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let _ = state.broadcaster.send(WsEvent::TaskUpdate {
+        task_id: id.clone(),
+        status: "open".into(),
+        pr_url: None,
+        branch_name: None,
+    });
+
+    // Notify waiting workers
+    if let Some(ref nurl) = state.nats_url {
+        let nurl = nurl.clone();
+        tokio::spawn(async move {
+            let _ = crate::nats::publish_task_available(&nurl, &id).await;
+        });
+    }
 
     Ok(StatusCode::OK)
 }

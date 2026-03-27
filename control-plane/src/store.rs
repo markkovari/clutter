@@ -289,6 +289,53 @@ impl EventStore {
         Ok(())
     }
 
+    /// Get a single task by id.
+    pub async fn get_task(&self, task_id: &str) -> Result<Option<Task>> {
+        let tasks = self.list_tasks(None).await?;
+        Ok(tasks.into_iter().find(|t| t.id.as_deref() == Some(task_id)))
+    }
+
+    /// Update description and/or repo_url on any task that is still open.
+    pub async fn update_task(
+        &self,
+        task_id: &str,
+        description: Option<&str>,
+        repo_url: Option<Option<&str>>,
+    ) -> Result<()> {
+        let mut sets = vec!["updated_at = time::now()".to_string()];
+        if let Some(d) = description {
+            let escaped = d.replace('\'', "\\'");
+            sets.push(format!("description = '{escaped}'"));
+        }
+        if let Some(r) = repo_url {
+            sets.push(format!("repo_url = {}", surql_option_str(r)));
+        }
+        let q = format!(
+            "UPDATE tasks SET {} WHERE meta::id(id) = '{task_id}'",
+            sets.join(", ")
+        );
+        self.db.query(q).await.context("Failed to update task")?;
+        Ok(())
+    }
+
+    /// Delete a task by id.
+    pub async fn delete_task(&self, task_id: &str) -> Result<()> {
+        let q = format!("DELETE type::thing('tasks', '{task_id}')");
+        self.db.query(q).await.context("Failed to delete task")?;
+        Ok(())
+    }
+
+    /// Reset a done/failed task back to open so it can be picked up again.
+    pub async fn requeue_task(&self, task_id: &str) -> Result<()> {
+        let q = format!(
+            "UPDATE tasks SET status = 'open', claimed_by = NONE, result = NONE, \
+             branch_name = NONE, pr_url = NONE, updated_at = time::now() \
+             WHERE meta::id(id) = '{task_id}'"
+        );
+        self.db.query(q).await.context("Failed to requeue task")?;
+        Ok(())
+    }
+
     /// Mark a task as failed with a reason.
     pub async fn fail_task(&self, task_id: &str, reason: &str) -> Result<()> {
         let reason_escaped = reason.replace('\'', "\\'");
