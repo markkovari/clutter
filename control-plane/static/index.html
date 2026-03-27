@@ -297,28 +297,34 @@ function connect() {
 }
 
 function handleEvent(ev) {
-  if (ev.task_update) {
-    const u = ev.task_update;
-    if (tasks[u.task_id]) {
-      tasks[u.task_id].status = u.status;
-      if (u.pr_url) tasks[u.task_id].pr_url = u.pr_url;
-      if (u.branch_name) tasks[u.task_id].branch_name = u.branch_name;
+  const t = ev.type;
+  if (t === 'task_update') {
+    if (tasks[ev.task_id]) {
+      tasks[ev.task_id].status = ev.status;
+      if (ev.pr_url) tasks[ev.task_id].pr_url = ev.pr_url;
+      if (ev.branch_name) tasks[ev.task_id].branch_name = ev.branch_name;
     }
     renderTasks();
-    appendEvent('task_update', `[task] ${u.task_id.slice(0,8)} → ${u.status}`);
-  } else if (ev.agent_status) {
-    const a = ev.agent_status;
-    agents[a.agent_id] = a;
-    if (a.status === 'idle' && !a.current_step) delete agents[a.agent_id];
+    fetchStats();
+    appendEvent('task_update', `[task] ${ev.task_id.slice(0,8)} -> ${ev.status}`);
+    // Auto-refresh events if this task is selected
+    if (selectedTaskId === ev.task_id) selectTask(ev.task_id);
+  } else if (t === 'agent_status') {
+    agents[ev.agent_id] = ev;
+    if (ev.status === 'idle' && !ev.current_step) delete agents[ev.agent_id];
     renderAgents();
-    appendEvent('agent_status', `[${a.agent_id}] ${a.status}${a.current_step ? ' ' + a.current_step : ''}`);
-  } else if (ev.conversation_turn) {
-    const c = ev.conversation_turn;
-    appendEvent('conversation_turn', `[${c.agent_id}/${c.role}] ${c.content.slice(0,120)}`);
-  } else if (ev.pipeline_event) {
-    const p = ev.pipeline_event;
-    appendEvent('other', `[${p.agent_id}] ${p.stage} ${p.status}`);
+    appendEvent('agent_status', `[${ev.agent_id}] ${ev.status}${ev.current_step ? ' ' + ev.current_step : ''}`);
+  } else if (t === 'conversation_turn') {
+    appendEvent('conversation_turn', `[${ev.agent_id}/${ev.role}] ${ev.content.slice(0,120)}`);
+  } else if (t === 'pipeline_event') {
+    appendEvent('other', `[${ev.agent_id}] ${ev.stage} ${ev.status}`);
+    // Refresh events if this task is selected
+    if (selectedTaskId === ev.task_id) selectTask(ev.task_id);
+  } else if (t === 'system_log') {
+    appendEvent('other', `[${ev.agent_id}] ${ev.lines.join(' | ').slice(0, 120)}`);
   }
+  // Re-fetch tasks to get updated attempts count
+  if (t === 'task_update') fetchTasks();
 }
 
 // ── Init ───────────────────────────────────────────────────────────────────────

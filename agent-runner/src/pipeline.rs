@@ -193,15 +193,27 @@ async fn run_pipeline(
 
     nats.publish_conversation("user", &prompt).await;
 
+    let mut claude_args = vec![
+        "--print".to_string(),
+        "--bare".to_string(),
+        "--allowedTools".to_string(), "Bash,Read,Write,Edit,Glob,Grep".to_string(),
+        "--max-turns".to_string(), "30".to_string(),
+    ];
+
+    // --dangerously-skip-permissions is blocked when running as root.
+    // Check uid via /proc or whoami; if not root, add the flag.
+    let is_root = std::env::var("USER").unwrap_or_default() == "root"
+        || std::fs::read_to_string("/proc/self/status")
+            .map(|s| s.contains("Uid:\t0\t"))
+            .unwrap_or(false);
+    if !is_root {
+        claude_args.push("--dangerously-skip-permissions".to_string());
+    }
+
+    claude_args.push(prompt);
+
     let claude_output = Command::new("claude")
-        .args([
-            "--print",
-            "--bare",
-            "--dangerously-skip-permissions",
-            "--allowedTools", "Bash,Read,Write,Edit,Glob,Grep",
-            "--max-turns", "30",
-            &prompt,
-        ])
+        .args(&claude_args)
         .current_dir(repo_dir)
         .output()
         .await
