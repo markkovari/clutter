@@ -19,10 +19,10 @@ pub struct Task {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
     /// How many times this task has been attempted (incremented on each claim).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deser_u32_or_null")]
     pub attempts: u32,
     /// Maximum retry attempts before the task stays failed (0 = no retries).
-    #[serde(default = "default_max_attempts")]
+    #[serde(default = "default_max_attempts", deserialize_with = "deser_u32_or_null_3")]
     pub max_attempts: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -30,6 +30,14 @@ pub struct Task {
 
 fn default_max_attempts() -> u32 {
     3
+}
+
+fn deser_u32_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Option::<u32>::deserialize(d).map(|v| v.unwrap_or(0))
+}
+
+fn deser_u32_or_null_3<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Option::<u32>::deserialize(d).map(|v| v.unwrap_or(3))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -77,8 +77,8 @@ impl EventStore {
             "DEFINE FIELD IF NOT EXISTS result ON tasks TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS branch_name ON tasks TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS pr_url ON tasks TYPE option<string>",
-            "DEFINE FIELD IF NOT EXISTS attempts ON tasks TYPE int",
-            "DEFINE FIELD IF NOT EXISTS max_attempts ON tasks TYPE int",
+            "DEFINE FIELD IF NOT EXISTS attempts ON tasks TYPE int DEFAULT 0",
+            "DEFINE FIELD IF NOT EXISTS max_attempts ON tasks TYPE int DEFAULT 3",
             "DEFINE FIELD IF NOT EXISTS created_at ON tasks TYPE datetime",
             "DEFINE FIELD IF NOT EXISTS updated_at ON tasks TYPE datetime",
             "DEFINE TABLE IF NOT EXISTS knowledge SCHEMAFULL",
@@ -94,6 +94,16 @@ impl EventStore {
                 .await
                 .with_context(|| format!("Schema init failed: {stmt}"))?;
         }
+
+        // Backfill: set defaults for all tasks unconditionally (idempotent — 0 is the
+        // correct default and max_attempts=3 is harmless if already set).
+        db.query("UPDATE tasks SET attempts = 0 WHERE attempts IS NONE")
+            .await
+            .context("Backfill attempts failed")?;
+        db.query("UPDATE tasks SET max_attempts = 3 WHERE max_attempts IS NONE")
+            .await
+            .context("Backfill max_attempts failed")?;
+
         Ok(())
     }
 
