@@ -61,6 +61,24 @@ impl AgentContainer {
         // Mount Docker socket so the agent can build images for the cluster.
         binds.push("/var/run/docker.sock:/var/run/docker.sock".to_string());
 
+        // Shared dependency caches — named Docker volumes pre-created by docker-compose.
+        // Parallel agents share downloaded crates/packages so only the first agent
+        // pays the download cost.
+        for (volume, container_path) in [
+            ("clutter_cargo-cache", "/root/.cargo/registry"),
+            ("clutter_npm-cache", "/root/.npm"),
+        ] {
+            // Only mount if the volume exists (avoids failures when running without compose).
+            let exists = std::process::Command::new("docker")
+                .args(["volume", "inspect", volume])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if exists {
+                binds.push(format!("{volume}:{container_path}"));
+            }
+        }
+
         let mut env = vec![format!("REPO_URL={}", repo_url)];
         env.extend(extra_env.iter().cloned());
 

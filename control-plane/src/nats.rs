@@ -7,8 +7,18 @@ use crate::broadcast::{Broadcaster, WsEvent};
 use crate::events::PipelineEvent;
 use crate::store::EventStore;
 
-/// Subscribe to NATS agent pipeline events, store them in SurrealDB, and
-/// fan them out over the WebSocket broadcaster for live dashboard updates.
+/// Conversation turn published by the agent-runner to `agent.{id}.conversation`.
+#[derive(Debug, serde::Deserialize)]
+struct ConversationMessage {
+    agent_id: String,
+    task_id: String,
+    role: String,
+    content: String,
+    timestamp: String,
+}
+
+/// Subscribe to NATS agent pipeline + conversation events, store pipeline events
+/// in SurrealDB, and fan everything out over the WebSocket broadcaster.
 pub async fn subscribe_store_and_broadcast(
     nats_url: &str,
     store: EventStore,
@@ -20,43 +30,63 @@ pub async fn subscribe_store_and_broadcast(
 
     info!(url = %nats_url, "Connected to NATS");
 
-    let mut subscriber = client
+    let mut pipeline_sub = client
         .subscribe("agent.*.pipeline")
         .await
         .context("Failed to subscribe to agent.*.pipeline")?;
 
-    info!("Subscribed to agent.*.pipeline");
+    let mut conv_sub = client
+        .subscribe("agent.*.conversation")
+        .await
+        .context("Failed to subscribe to agent.*.conversation")?;
 
-    while let Some(msg) = subscriber.next().await {
-        let payload = String::from_utf8_lossy(&msg.payload);
+    info!("Subscribed to agent.*.pipeline and agent.*.conversation");
 
-        match serde_json::from_str::<PipelineEvent>(&payload) {
-            Ok(event) => {
-                info!(
-                    agent = %event.agent_id,
-                    stage = %event.stage,
-                    status = %event.status,
-                    "Pipeline event received"
-                );
-
-                // Persist
-                if let Err(e) = store.store_event(&event).await {
-                    error!("Failed to store event: {e}");
+    loop {
+        tokio::select! {
+            Some(msg) = pipeline_sub.next() => {
+                let payload = String::from_utf8_lossy(&msg.payload);
+                match serde_json::from_str::<PipelineEvent>(&payload) {
+                    Ok(event) => {
+                        info!(
+                            agent = %event.agent_id,
+                            stage = %event.stage,
+                            status = %event.status,
+                            "Pipeline event"
+                        );
+                        if let Err(e) = store.store_event(&event).await {
+                            error!("Failed to store pipeline event: {e}");
+                        }
+                        let _ = broadcaster.send(WsEvent::PipelineEvent {
+                            agent_id: event.agent_id.clone(),
+                            task_id: event.task_id.clone(),
+                            stage: event.stage.clone(),
+                            status: event.status.to_string(),
+                            error: event.error.clone(),
+                            timestamp: event.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                        });
+                    }
+                    Err(e) => warn!("Bad pipeline event: {e} — {payload}"),
                 }
+            }
 
-                // Broadcast to WebSocket clients
-                let _ = broadcaster.send(WsEvent::PipelineEvent {
-                    agent_id: event.agent_id.clone(),
-                    task_id: event.task_id.clone(),
-                    stage: event.stage.clone(),
-                    status: event.status.to_string(),
-                    error: event.error.clone(),
-                    timestamp: event.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-                });
+            Some(msg) = conv_sub.next() => {
+                let payload = String::from_utf8_lossy(&msg.payload);
+                match serde_json::from_str::<ConversationMessage>(&payload) {
+                    Ok(turn) => {
+                        let _ = broadcaster.send(WsEvent::ConversationTurn {
+                            agent_id: turn.agent_id,
+                            task_id: turn.task_id,
+                            role: turn.role,
+                            content: turn.content,
+                            timestamp: turn.timestamp,
+                        });
+                    }
+                    Err(e) => warn!("Bad conversation message: {e} — {payload}"),
+                }
             }
-            Err(e) => {
-                warn!("Failed to parse pipeline event: {e} — payload: {payload}");
-            }
+
+            else => break,
         }
     }
 

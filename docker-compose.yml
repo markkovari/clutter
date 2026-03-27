@@ -16,11 +16,8 @@ services:
     volumes:
       - surreal-data:/data
 
-  # Phase 3: build-cache volume for shared Cargo/npm deps across agent containers
-  # Mount with: -v cargo-cache:/root/.cargo/registry on each agent container
-
 volumes:
   nats-data:
   surreal-data:
-  cargo-cache:    # Phase 4: shared Cargo registry cache
-  npm-cache:      # Phase 4: shared npm cache
+  cargo-cache:    # Shared Cargo registry — mounted into every agent container
+  npm-cache:      # Shared npm cache — mounted into every agent container
