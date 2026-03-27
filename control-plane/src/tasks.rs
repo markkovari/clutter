@@ -2,11 +2,13 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// A unit of work that agents can claim and execute.
-/// Matches the Phase 3 task schema from PHASE_3.md.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Task {
     pub id: Option<String>,
     pub description: String,
+    /// Git repository URL the agent should clone and work in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_url: Option<String>,
     pub status: TaskStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub claimed_by: Option<String>,
@@ -48,6 +50,7 @@ impl Task {
         Self {
             id: None,
             description: description.into(),
+            repo_url: None,
             status: TaskStatus::Open,
             claimed_by: None,
             result: None,
@@ -56,6 +59,11 @@ impl Task {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    pub fn with_repo(mut self, repo_url: impl Into<String>) -> Self {
+        self.repo_url = Some(repo_url.into());
+        self
     }
 }
 

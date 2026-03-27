@@ -24,16 +24,27 @@ use crate::tasks::Task;
 pub struct AppState {
     pub store: Arc<EventStore>,
     pub broadcaster: Broadcaster,
+    /// NATS URL for task-available notifications (None = no NATS)
+    pub nats_url: Option<String>,
 }
 
 /// Build the Axum router — exposed for integration tests.
 pub fn build_router(store: Arc<EventStore>, broadcaster: Broadcaster) -> Router {
-    let state = AppState { store, broadcaster };
+    build_router_with_nats(store, broadcaster, None)
+}
+
+pub fn build_router_with_nats(
+    store: Arc<EventStore>,
+    broadcaster: Broadcaster,
+    nats_url: Option<String>,
+) -> Router {
+    let state = AppState { store, broadcaster, nats_url };
 
     Router::new()
         .route("/ws", get(ws_handler))
         .route("/api/tasks", get(list_tasks).post(create_task))
         .route("/api/tasks/:id", patch(patch_task))
+        .route("/api/tasks/:id/events", get(list_task_events))
         .route("/api/events", get(list_events))
         .route("/api/events/failures", get(list_failures))
         .route("/api/knowledge/search", get(search_knowledge))
@@ -43,8 +54,13 @@ pub fn build_router(store: Arc<EventStore>, broadcaster: Broadcaster) -> Router 
         .with_state(state)
 }
 
-pub async fn serve(store: Arc<EventStore>, broadcaster: Broadcaster, port: u16) -> anyhow::Result<()> {
-    let app = build_router(store, broadcaster);
+pub async fn serve(
+    store: Arc<EventStore>,
+    broadcaster: Broadcaster,
+    port: u16,
+    nats_url: Option<String>,
+) -> anyhow::Result<()> {
+    let app = build_router_with_nats(store, broadcaster, nats_url);
 
     let addr = format!("0.0.0.0:{port}");
     info!(addr = %addr, "Dashboard API + WebSocket listening");
@@ -123,18 +139,32 @@ async fn list_tasks(
 #[derive(Deserialize)]
 struct CreateTaskBody {
     description: String,
+    repo_url: Option<String>,
 }
 
 async fn create_task(
     State(state): State<AppState>,
     Json(body): Json<CreateTaskBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let task = Task::new(body.description);
+    let mut task = Task::new(body.description);
+    if let Some(url) = body.repo_url {
+        task = task.with_repo(url);
+    }
     let id = state
         .store
         .create_task(&task)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Notify waiting agent workers via NATS (best-effort — ignore errors)
+    if let Some(ref nurl) = state.nats_url {
+        let nurl = nurl.clone();
+        let id2 = id.clone();
+        tokio::spawn(async move {
+            let _ = crate::nats::publish_task_available(&nurl, &id2).await;
+        });
+    }
+
     Ok(Json(serde_json::json!({"id": id})))
 }
 
@@ -199,6 +229,18 @@ async fn list_failures(
     state
         .store
         .get_recent_failures(24)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn list_task_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<crate::events::PipelineEvent>>, (StatusCode, String)> {
+    state
+        .store
+        .get_task_events(&id, 200)
         .await
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))

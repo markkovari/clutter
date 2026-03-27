@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, useCallback } from "react";
 interface Task {
   id: string | null;
   description: string;
+  repo_url: string | null;
   status: "open" | "claimed" | "in_progress" | "done" | "failed";
   claimed_by: string | null;
   result: string | null;
@@ -50,7 +51,7 @@ type WsEvent =
 const s = {
   app: {
     padding: "24px",
-    maxWidth: "1400px",
+    maxWidth: "1600px",
     margin: "0 auto",
     fontFamily: "monospace",
     background: "#0d1117",
@@ -197,6 +198,156 @@ function useWebSocket(onEvent: (e: WsEvent) => void) {
   return wsStatus;
 }
 
+// ── Task Detail Panel ──────────────────────────────────────────────────────────
+
+interface TaskDetailProps {
+  task: Task;
+  events: PipelineEvent[];
+  convTurns: ConversationTurn[];
+  onClose: () => void;
+}
+
+function TaskDetail({ task, events, convTurns, onClose }: TaskDetailProps) {
+  const convEndRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    convEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [convTurns]);
+
+  return (
+    <div style={{
+      position: "fixed",
+      top: 0,
+      right: 0,
+      width: "520px",
+      height: "100vh",
+      background: "#0d1117",
+      borderLeft: "1px solid #30363d",
+      display: "flex",
+      flexDirection: "column",
+      zIndex: 100,
+      overflowY: "auto",
+    }}>
+      {/* Header */}
+      <div style={{
+        display: "flex",
+        justifyContent: "space-between",
+        alignItems: "flex-start",
+        padding: "16px 20px",
+        borderBottom: "1px solid #21262d",
+        position: "sticky",
+        top: 0,
+        background: "#0d1117",
+        zIndex: 1,
+      }}>
+        <div>
+          <div style={{ fontSize: "14px", color: "#f0f6fc", fontWeight: "bold", maxWidth: "380px" }}>
+            {task.description}
+          </div>
+          <div style={{ marginTop: "6px", display: "flex", gap: "8px", flexWrap: "wrap" as const }}>
+            <span style={s.badge(task.status)}>{task.status}</span>
+            {task.claimed_by && (
+              <span style={{ fontSize: "11px", color: "#8b949e" }}>by {task.claimed_by}</span>
+            )}
+            {task.repo_url && (
+              <a href={task.repo_url} target="_blank" rel="noreferrer"
+                style={{ fontSize: "11px", color: "#58a6ff" }}>
+                {task.repo_url.replace("https://github.com/", "")}
+              </a>
+            )}
+          </div>
+          {(task.branch_name || task.pr_url) && (
+            <div style={{ marginTop: "6px", display: "flex", gap: "12px" }}>
+              {task.branch_name && (
+                <span style={{ fontSize: "11px", color: "#58a6ff" }}>⎇ {task.branch_name}</span>
+              )}
+              {task.pr_url && (
+                <a href={task.pr_url} target="_blank" rel="noreferrer"
+                  style={{ fontSize: "11px", color: "#3fb950" }}>PR ↗</a>
+              )}
+            </div>
+          )}
+        </div>
+        <button onClick={onClose} style={{
+          background: "none",
+          border: "none",
+          color: "#8b949e",
+          cursor: "pointer",
+          fontSize: "18px",
+          lineHeight: 1,
+          padding: "2px 6px",
+        }}>✕</button>
+      </div>
+
+      {/* Pipeline events */}
+      <div style={{ padding: "16px 20px", borderBottom: "1px solid #21262d" }}>
+        <div style={s.sectionTitle}>Pipeline Events ({events.length})</div>
+        {events.length === 0 ? (
+          <div style={{ fontSize: "12px", color: "#6e7681" }}>No events recorded yet.</div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+            {events.map((ev, i) => (
+              <div key={i} style={{
+                display: "flex",
+                alignItems: "baseline",
+                gap: "8px",
+                fontSize: "12px",
+              }}>
+                <span style={{ color: "#6e7681", flexShrink: 0 }}>
+                  {new Date(ev.timestamp).toLocaleTimeString()}
+                </span>
+                <span style={{ ...s.badge(ev.status), fontSize: "10px" }}>{ev.status}</span>
+                <span style={{ color: "#c9d1d9" }}>{ev.stage}</span>
+                {ev.error && (
+                  <span style={{ color: "#f85149", flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    — {ev.error}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Conversation */}
+      <div style={{ padding: "16px 20px", flex: 1 }}>
+        <div style={s.sectionTitle}>Conversation ({convTurns.length} turns)</div>
+        {convTurns.length === 0 ? (
+          <div style={{ fontSize: "12px", color: "#6e7681" }}>No conversation turns yet.</div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+            {convTurns.map((turn, i) => (
+              <div key={i} style={{
+                display: "flex",
+                flexDirection: "column",
+                alignItems: turn.role === "user" ? "flex-end" : "flex-start",
+              }}>
+                <div style={{ fontSize: "11px", color: "#6e7681", marginBottom: "2px" }}>
+                  {turn.role} · {new Date(turn.timestamp).toLocaleTimeString()}
+                </div>
+                <div style={{
+                  background: turn.role === "user" ? "#1a3a5c"
+                    : turn.role === "assistant" ? "#1c2128"
+                    : "#21262d",
+                  border: "1px solid #30363d",
+                  borderRadius: "6px",
+                  padding: "8px 12px",
+                  maxWidth: "90%",
+                  fontSize: "12px",
+                  whiteSpace: "pre-wrap",
+                  wordBreak: "break-word",
+                }}>
+                  {turn.content}
+                </div>
+              </div>
+            ))}
+            <div ref={convEndRef} />
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // ── App ───────────────────────────────────────────────────────────────────────
 
 const API = "";
@@ -206,54 +357,92 @@ export default function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [failures, setFailures] = useState<PipelineEvent[]>([]);
   const [newDesc, setNewDesc] = useState("");
+  const [newRepo, setNewRepo] = useState("");
   const [addError, setAddError] = useState("");
   const [loading, setLoading] = useState(false);
   const [lastRefresh, setLastRefresh] = useState<Date>(new Date());
 
-  // Conversation log: keyed by agent_id
-  const [convLog, setConvLog] = useState<Map<string, ConversationTurn[]>>(new Map());
+  // Conversation log: keyed by task_id (for the detail panel) and agent_id (for agent panel)
+  const [convByTask, setConvByTask] = useState<Map<string, ConversationTurn[]>>(new Map());
+  const [convByAgent, setConvByAgent] = useState<Map<string, ConversationTurn[]>>(new Map());
   const [agentStatuses, setAgentStatuses] = useState<Map<string, AgentStatusEvent>>(new Map());
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
+  // Task detail panel
+  const [selectedTask, setSelectedTask] = useState<Task | null>(null);
+  const [taskEvents, setTaskEvents] = useState<PipelineEvent[]>([]);
+
+  const fetchTaskEvents = useCallback(async (taskId: string) => {
+    try {
+      const data = await fetch(`${API}/api/tasks/${taskId}/events`).then((r) => r.json());
+      setTaskEvents(Array.isArray(data) ? data : []);
+    } catch {
+      setTaskEvents([]);
+    }
+  }, []);
+
+  const openTask = useCallback(async (task: Task) => {
+    setSelectedTask(task);
+    if (task.id) await fetchTaskEvents(task.id);
+  }, [fetchTaskEvents]);
+
+  // Keep task detail panel events up-to-date via WS
   const handleWsEvent = useCallback((event: WsEvent) => {
     switch (event.type) {
       case "conversation_turn": {
         const turn = event;
-        setConvLog((prev: Map<string, ConversationTurn[]>) => {
+        setConvByAgent((prev) => {
           const next = new Map(prev);
           const turns = next.get(turn.agent_id) ?? [];
-          const updated = [...turns, turn].slice(-MAX_CONV_TURNS);
-          next.set(turn.agent_id, updated);
+          next.set(turn.agent_id, [...turns, turn].slice(-MAX_CONV_TURNS));
           return next;
         });
-        setSelectedAgent((prev: string | null) => prev ?? turn.agent_id);
+        setConvByTask((prev) => {
+          const next = new Map(prev);
+          const turns = next.get(turn.task_id) ?? [];
+          next.set(turn.task_id, [...turns, turn].slice(-MAX_CONV_TURNS));
+          return next;
+        });
+        setSelectedAgent((prev) => prev ?? turn.agent_id);
         break;
       }
       case "task_update": {
         const upd = event;
-        setTasks((prev: Task[]) =>
-          prev.map((t: Task) =>
+        setTasks((prev) =>
+          prev.map((t) =>
             t.id === upd.task_id
               ? { ...t, status: upd.status as Task["status"], pr_url: upd.pr_url, branch_name: upd.branch_name }
               : t
           )
         );
+        // Update selected task if it's the one being updated
+        setSelectedTask((prev) =>
+          prev?.id === upd.task_id
+            ? { ...prev, status: upd.status as Task["status"], pr_url: upd.pr_url, branch_name: upd.branch_name }
+            : prev
+        );
         break;
       }
       case "agent_status": {
-        const st = event;
-        setAgentStatuses((prev: Map<string, AgentStatusEvent>) => {
+        setAgentStatuses((prev) => {
           const next = new Map(prev);
-          next.set(st.agent_id, st);
+          next.set(event.agent_id, event);
           return next;
         });
         break;
       }
       case "pipeline_event": {
         if (event.status === "failed") {
-          setFailures((prev: PipelineEvent[]) => [event, ...prev].slice(0, 50));
+          setFailures((prev) => [event, ...prev].slice(0, 50));
         }
+        // Append to task detail if it's the selected task
+        setSelectedTask((prev) => {
+          if (prev?.id === event.task_id || prev?.claimed_by === event.agent_id) {
+            setTaskEvents((evts) => [...evts, event]);
+          }
+          return prev;
+        });
         break;
       }
     }
@@ -261,10 +450,10 @@ export default function App() {
 
   const wsStatus = useWebSocket(handleWsEvent);
 
-  // Auto-scroll conversation log
+  // Auto-scroll agent conversation log
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [convLog, selectedAgent]);
+  }, [convByAgent, selectedAgent]);
 
   const fetchAll = useCallback(async () => {
     setLoading(true);
@@ -285,7 +474,6 @@ export default function App() {
 
   useEffect(() => {
     fetchAll();
-    // Light poll for task list (WS updates status in real-time, this catches any missed)
     const interval = setInterval(fetchAll, 15000);
     return () => clearInterval(interval);
   }, [fetchAll]);
@@ -295,13 +483,16 @@ export default function App() {
     setAddError("");
     if (!newDesc.trim()) return;
     try {
+      const body: { description: string; repo_url?: string } = { description: newDesc.trim() };
+      if (newRepo.trim()) body.repo_url = newRepo.trim();
       const res = await fetch(`${API}/api/tasks`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ description: newDesc.trim() }),
+        body: JSON.stringify(body),
       });
       if (!res.ok) throw new Error(await res.text());
       setNewDesc("");
+      setNewRepo("");
       await fetchAll();
     } catch (err: unknown) {
       setAddError(String(err));
@@ -317,10 +508,11 @@ export default function App() {
 
   const agents = Array.from(new Set([
     ...Array.from(agentStatuses.keys()),
-    ...Array.from(convLog.keys()),
+    ...Array.from(convByAgent.keys()),
   ])).sort();
 
-  const activeConv = selectedAgent ? (convLog.get(selectedAgent) ?? []) : [];
+  const activeConvAgent = selectedAgent ? (convByAgent.get(selectedAgent) ?? []) : [];
+  const taskConvTurns = selectedTask?.id ? (convByTask.get(selectedTask.id) ?? []) : [];
 
   return (
     <div style={s.app}>
@@ -372,23 +564,42 @@ export default function App() {
               <tr>
                 <th style={s.th}>Status</th>
                 <th style={s.th}>Description</th>
+                <th style={s.th}>Repo</th>
                 <th style={s.th}>Agent</th>
                 <th style={s.th}>Branch / PR</th>
               </tr>
             </thead>
             <tbody>
               {tasks.length === 0 ? (
-                <tr><td style={{ ...s.td, color: "#8b949e" }} colSpan={4}>No tasks yet.</td></tr>
+                <tr><td style={{ ...s.td, color: "#8b949e" }} colSpan={5}>No tasks yet.</td></tr>
               ) : tasks.map((t, i) => (
-                <tr key={t.id ?? i}>
+                <tr
+                  key={t.id ?? i}
+                  onClick={() => openTask(t)}
+                  style={{
+                    cursor: "pointer",
+                    background: selectedTask?.id === t.id ? "#1c2128" : "transparent",
+                  }}
+                >
                   <td style={s.td}><span style={s.badge(t.status)}>{t.status}</span></td>
-                  <td style={{ ...s.td, maxWidth: "200px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  <td style={{ ...s.td, maxWidth: "180px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     {t.description}
+                  </td>
+                  <td style={{ ...s.td, fontSize: "12px", maxWidth: "120px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {t.repo_url
+                      ? <a href={t.repo_url} target="_blank" rel="noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          style={{ color: "#58a6ff" }}>
+                          {t.repo_url.replace("https://github.com/", "")}
+                        </a>
+                      : <span style={{ color: "#6e7681" }}>—</span>}
                   </td>
                   <td style={{ ...s.td, color: "#8b949e" }}>{t.claimed_by ?? "—"}</td>
                   <td style={{ ...s.td, fontSize: "12px" }}>
                     {t.branch_name && <div style={{ color: "#58a6ff" }}>{t.branch_name}</div>}
-                    {t.pr_url && <a href={t.pr_url} target="_blank" rel="noreferrer" style={{ color: "#3fb950" }}>PR ↗</a>}
+                    {t.pr_url && <a href={t.pr_url} target="_blank" rel="noreferrer"
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ color: "#3fb950" }}>PR ↗</a>}
                     {!t.branch_name && !t.pr_url && "—"}
                   </td>
                 </tr>
@@ -398,14 +609,22 @@ export default function App() {
 
           {/* Add task */}
           <div style={{ marginTop: "16px" }}>
-            <form onSubmit={addTask} style={{ display: "flex", alignItems: "center" }}>
+            <form onSubmit={addTask} style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+              <div style={{ display: "flex", alignItems: "center" }}>
+                <input
+                  style={s.input}
+                  value={newDesc}
+                  onChange={(e) => setNewDesc(e.target.value)}
+                  placeholder="Task description…"
+                />
+                <button type="submit" style={s.button}>+ Add</button>
+              </div>
               <input
-                style={s.input}
-                value={newDesc}
-                onChange={(e) => setNewDesc(e.target.value)}
-                placeholder="New task description…"
+                style={{ ...s.input, width: "356px" }}
+                value={newRepo}
+                onChange={(e) => setNewRepo(e.target.value)}
+                placeholder="Repository URL (e.g. https://github.com/org/repo)"
               />
-              <button type="submit" style={s.button}>+ Add</button>
             </form>
             {addError && <div style={s.error}>{addError}</div>}
           </div>
@@ -420,7 +639,7 @@ export default function App() {
             <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
               {agents.map((agentId) => {
                 const st = agentStatuses.get(agentId);
-                const turns = convLog.get(agentId)?.length ?? 0;
+                const turns = convByAgent.get(agentId)?.length ?? 0;
                 return (
                   <div
                     key={agentId}
@@ -454,15 +673,15 @@ export default function App() {
         </div>
       </div>
 
-      {/* Live conversation log */}
-      {selectedAgent && (
+      {/* Live agent conversation log (agent-centric view) */}
+      {selectedAgent && !selectedTask && (
         <div style={s.section}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
             <div style={s.sectionTitle}>
               Conversation — {selectedAgent}
-              <span style={{ marginLeft: "8px", color: "#6e7681" }}>({activeConv.length} turns)</span>
+              <span style={{ marginLeft: "8px", color: "#6e7681" }}>({activeConvAgent.length} turns)</span>
             </div>
-            <button style={s.refreshBtn} onClick={() => setConvLog((p) => { const n = new Map(p); n.delete(selectedAgent); return n; })}>
+            <button style={s.refreshBtn} onClick={() => setConvByAgent((p) => { const n = new Map(p); n.delete(selectedAgent); return n; })}>
               Clear
             </button>
           </div>
@@ -477,9 +696,9 @@ export default function App() {
             flexDirection: "column",
             gap: "10px",
           }}>
-            {activeConv.length === 0 ? (
+            {activeConvAgent.length === 0 ? (
               <div style={{ color: "#6e7681", fontSize: "12px" }}>No conversation yet. Turns will appear here in real-time.</div>
-            ) : activeConv.map((turn, i) => (
+            ) : activeConvAgent.map((turn, i) => (
               <div key={i} style={{
                 display: "flex",
                 flexDirection: "column",
@@ -538,6 +757,16 @@ export default function App() {
             </tbody>
           </table>
         </div>
+      )}
+
+      {/* Task detail side panel */}
+      {selectedTask && (
+        <TaskDetail
+          task={selectedTask}
+          events={taskEvents}
+          convTurns={taskConvTurns}
+          onClose={() => { setSelectedTask(null); setTaskEvents([]); }}
+        />
       )}
     </div>
   );

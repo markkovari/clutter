@@ -11,6 +11,7 @@ mod tasks;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use futures_util::StreamExt as _;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -146,7 +147,7 @@ enum Commands {
         surreal_pass: String,
     },
 
-    /// Phase 3: Start the dashboard API server
+    /// Start the dashboard API server (optionally with an embedded agent pool)
     Serve {
         /// Port for the HTTP API
         #[arg(long, default_value = "3001")]
@@ -164,6 +165,31 @@ enum Commands {
         /// NATS URL to subscribe for live pipeline events (optional)
         #[arg(long, env = "NATS_URL")]
         nats_url: Option<String>,
+
+        /// Number of parallel agent workers to run against the task queue.
+        /// Set to 0 to run the API server only (no agents).
+        #[arg(long, env = "AGENT_POOL_SIZE", default_value = "0")]
+        agents: usize,
+
+        /// Docker image for agent containers (required when --agents > 0)
+        #[arg(long, env = "AGENT_IMAGE", default_value = "clutter-agent:latest")]
+        image: String,
+
+        /// Shared volume mounts passed to every agent container (host:container, repeatable)
+        #[arg(long, short = 'v')]
+        volume: Vec<String>,
+
+        /// Default repo URL for tasks that don't carry their own (optional)
+        #[arg(long, env = "DEFAULT_REPO_URL", default_value = "")]
+        default_repo: String,
+
+        /// GitHub base branch for PRs
+        #[arg(long, default_value = "main")]
+        base_branch: String,
+
+        /// CPU usage ceiling (0-100); agents pause above this threshold
+        #[arg(long, default_value = "80")]
+        max_cpu_pct: u64,
     },
 
     /// Phase 3: Query the knowledge layer
@@ -451,31 +477,34 @@ async fn main() -> Result<()> {
             Ok(())
         }
 
-        // ── Phase 3: dashboard server ─────────────────────────────────────────
+        // ── Dashboard server (+ optional embedded agent pool) ─────────────────
         Commands::Serve {
             port,
             surreal_url,
             surreal_user,
             surreal_pass,
             nats_url,
+            agents: agent_count,
+            image,
+            volume,
+            default_repo,
+            base_branch,
+            max_cpu_pct,
         } => {
             let store = Arc::new(
                 EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?,
             );
             let broadcaster = new_broadcaster();
 
-            // If NATS is available, subscribe to pipeline events and fan them
-            // out over the WebSocket broadcaster so the dashboard sees them live.
+            // NATS subscriber — fan events out over WebSocket
             if let Some(ref nurl) = nats_url {
                 let nurl = nurl.clone();
-                let surreal_url = surreal_url.clone();
-                let surreal_user = surreal_user.clone();
-                let surreal_pass = surreal_pass.clone();
+                let su = surreal_url.clone();
+                let suser = surreal_user.clone();
+                let spass = surreal_pass.clone();
                 let bc = broadcaster.clone();
                 tokio::spawn(async move {
-                    if let Ok(sub_store) =
-                        EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await
-                    {
+                    if let Ok(sub_store) = EventStore::connect(&su, &suser, &spass).await {
                         if let Err(e) =
                             crate::nats::subscribe_store_and_broadcast(&nurl, sub_store, bc).await
                         {
@@ -485,7 +514,51 @@ async fn main() -> Result<()> {
                 });
             }
 
-            dashboard::serve(store, broadcaster, port).await
+            // Embedded agent pool — spawn workers that claim tasks and run containers
+            if agent_count > 0 {
+                info!(agents = agent_count, image = %image, "Starting embedded agent pool");
+                let conflict_tracker = Arc::new(Mutex::new(ConflictTracker::new()));
+                let volumes = Arc::new(volume);
+                let image = Arc::new(image);
+                let nats_url_pool = Arc::new(
+                    nats_url.clone().unwrap_or_else(|| "nats://localhost:4222".to_string()),
+                );
+                let base_branch = Arc::new(base_branch);
+                let default_repo = Arc::new(default_repo);
+
+                for idx in 0..agent_count {
+                    let store = Arc::clone(&store);
+                    let tracker = Arc::clone(&conflict_tracker);
+                    let volumes = Arc::clone(&volumes);
+                    let image = Arc::clone(&image);
+                    let nats_url_pool = Arc::clone(&nats_url_pool);
+                    let base_branch = Arc::clone(&base_branch);
+                    let default_repo = Arc::clone(&default_repo);
+                    let broadcaster = broadcaster.clone();
+
+                    tokio::spawn(async move {
+                        let agent_id = format!("agent-{}", idx + 1);
+                        // Use default_repo as the fallback repo for tasks that
+                        // don't carry their own repo_url.
+                        agent_worker(
+                            &agent_id,
+                            &image,
+                            &default_repo,
+                            &volumes,
+                            &nats_url_pool,
+                            &base_branch,
+                            store,
+                            tracker,
+                            broadcaster,
+                            Duration::from_secs(2),
+                            max_cpu_pct,
+                        )
+                        .await;
+                    });
+                }
+            }
+
+            dashboard::serve(store, broadcaster, port, nats_url).await
         }
 
         // ── Phase 3: task queue management ────────────────────────────────────
@@ -684,6 +757,18 @@ async fn agent_worker(
     poll: Duration,
     max_cpu_pct: u64,
 ) {
+    // Connect to NATS for event-driven task dispatch (best-effort; falls back to polling)
+    let nats_client = crate::nats::connect(nats_url).await.ok();
+    let nats_sub: Option<async_nats::Subscriber> = match &nats_client {
+        Some(c) => c.subscribe("tasks.available").await.ok(),
+        None => {
+            warn!(agent = %agent_id, "Could not connect to NATS — falling back to 3s poll");
+            None
+        }
+    };
+    // Wrap in a Mutex so we can call recv in the loop (Subscriber is not Clone)
+    let nats_sub = nats_sub.map(|s| tokio::sync::Mutex::new(s));
+
     loop {
         // Phase 4: resource-aware — check CPU headroom before claiming
         if let Some(pct) = system_cpu_usage().await {
@@ -703,8 +788,15 @@ async fn agent_worker(
         let task = match store.claim_task(agent_id).await {
             Ok(Some(t)) => t,
             Ok(None) => {
-                info!(agent = %agent_id, "No open tasks, worker done");
-                return;
+                // Queue empty — wait for a NATS notification or fall back to 3s poll
+                if let Some(ref sub_mutex) = nats_sub {
+                    let mut sub = sub_mutex.lock().await;
+                    // Wait up to 30s for a notification; timeout → just retry
+                    let _ = tokio::time::timeout(Duration::from_secs(30), sub.next()).await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                continue;
             }
             Err(e) => {
                 error!(agent = %agent_id, "Failed to claim task: {e}");
@@ -714,7 +806,9 @@ async fn agent_worker(
         };
 
         let task_id = task.id.clone().unwrap_or_else(|| "unknown".to_string());
-        info!(agent = %agent_id, task = %task_id, desc = %task.description, "Claimed task");
+        // Use the repo embedded in the task; fall back to the swarm-level default.
+        let effective_repo = task.repo_url.as_deref().unwrap_or(repo);
+        info!(agent = %agent_id, task = %task_id, desc = %task.description, repo = %effective_repo, "Claimed task");
 
         // Broadcast that agent started a new task
         let _ = broadcaster.send(crate::broadcast::WsEvent::AgentStatus {
@@ -749,11 +843,12 @@ async fn agent_worker(
             format!("AGENT_ID={agent_id}"),
             format!("TASK_ID={task_id}"),
             format!("TASK_DESCRIPTION={}", task.description),
+            format!("REPO_URL={effective_repo}"),
             format!("NATS_URL={nats_url}"),
             format!("GIT_BRANCH={branch}"),
         ];
 
-        let container = match AgentContainer::start(image, repo, &container_name, volumes, &env_extra).await {
+        let container = match AgentContainer::start(image, effective_repo, &container_name, volumes, &env_extra).await {
             Ok(c) => c,
             Err(e) => {
                 error!(agent = %agent_id, task = %task_id, "Failed to start container: {e}");

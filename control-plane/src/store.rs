@@ -65,6 +65,7 @@ impl EventStore {
             "DEFINE FIELD IF NOT EXISTS timestamp ON events TYPE datetime",
             "DEFINE TABLE IF NOT EXISTS tasks SCHEMAFULL",
             "DEFINE FIELD IF NOT EXISTS description ON tasks TYPE string",
+            "DEFINE FIELD IF NOT EXISTS repo_url ON tasks TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS status ON tasks TYPE string",
             "DEFINE FIELD IF NOT EXISTS claimed_by ON tasks TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS result ON tasks TYPE option<string>",
@@ -129,6 +130,19 @@ impl EventStore {
         Ok(events)
     }
 
+    /// Get all events for a specific task, ordered by timestamp ascending.
+    pub async fn get_task_events(&self, task_id: &str, limit: usize) -> Result<Vec<PipelineEvent>> {
+        let mut result = self
+            .db
+            .query("SELECT * FROM events WHERE task_id = $task_id ORDER BY timestamp ASC LIMIT $limit")
+            .bind(("task_id", task_id.to_string()))
+            .bind(("limit", limit))
+            .await
+            .context("Failed to query task events")?;
+        let events: Vec<PipelineEvent> = result.take(0).context("Failed to deserialize events")?;
+        Ok(events)
+    }
+
     /// Get all failed events from the last N hours.
     pub async fn get_recent_failures(&self, hours: u64) -> Result<Vec<PipelineEvent>> {
         let query = format!(
@@ -162,25 +176,23 @@ impl EventStore {
 
     /// Create a new task in the queue.
     pub async fn create_task(&self, task: &Task) -> Result<String> {
-        // Generate a simple alphanumeric ID (no hyphens) so type::thing round-trips cleanly
         let task_id = uuid::Uuid::new_v4().simple().to_string();
-        self.db
-            .query(
-                "CREATE type::thing('tasks', $task_id) SET
-                    description = $description,
-                    status = $status,
-                    claimed_by = NONE,
-                    result = NONE,
-                    branch_name = NONE,
-                    pr_url = NONE,
-                    created_at = time::now(),
-                    updated_at = time::now()",
-            )
-            .bind(("task_id", task_id.clone()))
-            .bind(("description", task.description.clone()))
-            .bind(("status", task.status.to_string()))
-            .await
-            .context("Failed to create task")?;
+        let repo_lit = surql_option_str(task.repo_url.as_deref());
+        let desc_escaped = task.description.replace('\'', "\\'");
+        let status = task.status.to_string();
+        let q = format!(
+            "CREATE type::thing('tasks', '{task_id}') SET
+                description = '{desc_escaped}',
+                repo_url = {repo_lit},
+                status = '{status}',
+                claimed_by = NONE,
+                result = NONE,
+                branch_name = NONE,
+                pr_url = NONE,
+                created_at = time::now(),
+                updated_at = time::now()"
+        );
+        self.db.query(&q).await.context("Failed to create task")?;
         Ok(task_id)
     }
 
@@ -191,7 +203,7 @@ impl EventStore {
         let mut result = if let Some(s) = status {
             self.db
                 .query(
-                    "SELECT meta::id(id) AS id, description, status, claimed_by, result,
+                    "SELECT meta::id(id) AS id, description, repo_url, status, claimed_by, result,
                             branch_name, pr_url, created_at, updated_at
                      FROM tasks WHERE status = $status ORDER BY created_at ASC",
                 )
@@ -201,7 +213,7 @@ impl EventStore {
         } else {
             self.db
                 .query(
-                    "SELECT meta::id(id) AS id, description, status, claimed_by, result,
+                    "SELECT meta::id(id) AS id, description, repo_url, status, claimed_by, result,
                             branch_name, pr_url, created_at, updated_at
                      FROM tasks ORDER BY created_at ASC",
                 )
@@ -262,7 +274,6 @@ impl EventStore {
         branch_name: Option<&str>,
         pr_url: Option<&str>,
     ) -> Result<()> {
-        let now = chrono::Utc::now().to_rfc3339();
         let result_lit = surql_option_str(result);
         let branch_lit = surql_option_str(branch_name);
         let pr_lit = surql_option_str(pr_url);

@@ -5,5 +5,11 @@ ruvector.db
 target/
 Cargo.lock
 
+# Node / frontend
+node_modules/
+dashboard/node_modules/
+dashboard/dist/
+dashboard/.vite/
+
 # Test fixtures
 test-repo/

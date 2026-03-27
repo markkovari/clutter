@@ -31,7 +31,25 @@ impl AgentContainer {
             .context(format!("Image '{}' not found. Build it first.", image))?;
 
         // Parse volume mounts: "host:container" or "host:container:ro"
-        let binds: Vec<String> = volumes.to_vec();
+        let mut binds: Vec<String> = volumes.to_vec();
+
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+
+        // Mount the host's Claude Code auth so the agent reuses the local session.
+        // No ANTHROPIC_API_KEY env var needed.
+        let claude_dir = format!("{home}/.claude");
+        if std::path::Path::new(&claude_dir).exists() {
+            binds.push(format!("{claude_dir}:/root/.claude:ro"));
+        }
+
+        // Mount kubeconfig so helm/kubectl inside the agent hits the host cluster.
+        let kube_config = format!("{home}/.kube/config");
+        if std::path::Path::new(&kube_config).exists() {
+            binds.push(format!("{kube_config}:/root/.kube/config:ro"));
+        }
+
+        // Mount Docker socket so the agent can build images for the cluster.
+        binds.push("/var/run/docker.sock:/var/run/docker.sock".to_string());
 
         let mut env = vec![format!("REPO_URL={}", repo_url)];
         env.extend(extra_env.iter().cloned());
@@ -40,7 +58,8 @@ impl AgentContainer {
             image: Some(image.to_string()),
             env: Some(env),
             host_config: Some(bollard::models::HostConfig {
-                binds: if binds.is_empty() { None } else { Some(binds) },
+                binds: Some(binds),
+                group_add: Some(vec!["docker".to_string()]),
                 ..Default::default()
             }),
             ..Default::default()
