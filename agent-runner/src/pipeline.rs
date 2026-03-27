@@ -210,7 +210,6 @@ async fn run_pipeline(
     // Agent container runs as non-root user so --dangerously-skip-permissions works.
     let claude_args = vec![
         "--print".to_string(),
-        "--bare".to_string(),
         "--dangerously-skip-permissions".to_string(),
         "--allowedTools".to_string(),
         "Bash,Read,Write,Edit,Glob,Grep".to_string(),

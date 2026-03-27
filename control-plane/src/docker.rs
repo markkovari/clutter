@@ -150,6 +150,33 @@ impl AgentContainer {
             }
         }
 
+        // Extract Claude Code credentials from macOS Keychain and write a
+        // .credentials.json that Claude can read inside the container.
+        // Claude Code stores OAuth tokens in the keychain under "Claude Code-credentials".
+        if let Ok(output) = std::process::Command::new("security")
+            .args([
+                "find-generic-password",
+                "-s",
+                "Claude Code-credentials",
+                "-w",
+            ])
+            .output()
+        {
+            if output.status.success() {
+                let creds = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !creds.is_empty() {
+                    let creds_path =
+                        std::env::temp_dir().join(format!("clutter-creds-{name}.json"));
+                    if std::fs::write(&creds_path, &creds).is_ok() {
+                        binds.push(format!(
+                            "{}:/home/agent/.claude/.credentials.json:ro",
+                            creds_path.to_string_lossy()
+                        ));
+                    }
+                }
+            }
+        }
+
         let mut env = vec![format!("REPO_URL={}", repo_url)];
         env.extend(extra_env.iter().cloned());
 
