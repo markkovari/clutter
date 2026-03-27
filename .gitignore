@@ -3,7 +3,6 @@ ruvector.db
 
 # Rust
 target/
-Cargo.lock
 
 # Node / frontend
 node_modules/

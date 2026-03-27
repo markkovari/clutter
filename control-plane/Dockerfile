@@ -6,14 +6,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 
-# Cache dependency compilation separately from source
+# Copy workspace root files
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src && echo 'fn main() {}' > src/main.rs && \
-    cargo build --release --bin clutter-control-plane 2>/dev/null || true && \
-    rm -f src/main.rs
 
-COPY src ./src
-COPY tests ./tests
+# Copy crate manifests for dependency caching
+COPY control-plane/Cargo.toml control-plane/Cargo.toml
+COPY agent-runner/Cargo.toml agent-runner/Cargo.toml
+
+# Create stubs so the workspace resolves and dependencies can be cached
+RUN mkdir -p control-plane/src agent-runner/src \
+    && echo 'fn main() {}' > control-plane/src/main.rs \
+    && echo '' > control-plane/src/lib.rs \
+    && echo 'fn main() {}' > agent-runner/src/main.rs \
+    && cargo build --release --bin clutter-control-plane 2>/dev/null || true \
+    && rm -rf control-plane/src agent-runner/src
+
+# Copy actual source
+COPY control-plane/src control-plane/src
+COPY control-plane/tests control-plane/tests
 RUN cargo build --release --bin clutter-control-plane
 
 # ── Runtime stage ──────────────────────────────────────────────────────────────
@@ -24,8 +34,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /build/target/release/clutter-control-plane /usr/local/bin/
 
-# Static dashboard assets (optional — served by tower-http if present)
-COPY static /static 2>/dev/null || true
+# Static dashboard assets (served by tower-http if present)
+COPY control-plane/static /static
 
 EXPOSE 3001
 
