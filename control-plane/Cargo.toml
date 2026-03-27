@@ -23,7 +23,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tar = "0.4"
 futures-util = "0.3"
 async-nats = "0.38"
-surrealdb = { version = "3", features = ["kv-mem", "kv-surrealkv"] }
+surrealdb = { version = "2", features = ["kv-mem", "kv-surrealkv"] }
 chrono = { version = "0.4", features = ["serde"] }
 axum = { version = "0.7", features = ["ws"] }
 tower-http = { version = "0.5", features = ["cors", "fs"] }
