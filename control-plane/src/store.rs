@@ -351,6 +351,34 @@ impl EventStore {
         Ok(())
     }
 
+    /// Requeue tasks stuck in `claimed` or `in_progress` for longer than
+    /// `timeout_mins` minutes.  Returns the ids that were requeued.
+    ///
+    /// A task is considered stuck when `updated_at` is older than `timeout_mins`
+    /// minutes AND its status is `claimed` or `in_progress`.
+    pub async fn requeue_stale_tasks(&self, timeout_mins: u64) -> Result<Vec<String>> {
+        // Fetch all tasks; filter by status + age in Rust
+        // (surrealkv does not reliably support datetime arithmetic in WHERE clauses).
+        let all = self.list_tasks(None).await?;
+        let cutoff = chrono::Utc::now()
+            - chrono::Duration::minutes(timeout_mins as i64);
+
+        let mut requeued = Vec::new();
+        for task in all {
+            let stale = matches!(task.status, TaskStatus::Claimed | TaskStatus::InProgress);
+            if !stale {
+                continue;
+            }
+            if task.updated_at < cutoff {
+                if let Some(ref id) = task.id {
+                    self.requeue_task(id).await?;
+                    requeued.push(id.clone());
+                }
+            }
+        }
+        Ok(requeued)
+    }
+
     /// Mark a task as failed with a reason.
     pub async fn fail_task(&self, task_id: &str, reason: &str) -> Result<()> {
         let reason_escaped = reason.replace('\'', "\\'");

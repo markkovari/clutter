@@ -121,6 +121,10 @@ enum Commands {
         /// Container backend: "docker" (default) or "k8s"
         #[arg(long, default_value = "docker", env = "AGENT_BACKEND")]
         backend: String,
+
+        /// Minutes before a claimed/in_progress task is considered stuck and requeued (0 = disabled)
+        #[arg(long, default_value = "60", env = "TASK_TIMEOUT_MINS")]
+        task_timeout_mins: u64,
     },
 
     /// Query stored events (Phase 2)
@@ -200,6 +204,10 @@ enum Commands {
         /// Container backend: "docker" (default) or "k8s"
         #[arg(long, default_value = "docker", env = "AGENT_BACKEND")]
         backend: String,
+
+        /// Minutes before a claimed/in_progress task is considered stuck and requeued (0 = disabled)
+        #[arg(long, default_value = "60", env = "TASK_TIMEOUT_MINS")]
+        task_timeout_mins: u64,
     },
 
     /// Phase 3: Query the knowledge layer
@@ -333,6 +341,7 @@ async fn main() -> Result<()> {
             base_branch,
             max_cpu_pct,
             backend,
+            task_timeout_mins,
         } => {
             let store = Arc::new(
                 EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?,
@@ -367,8 +376,28 @@ async fn main() -> Result<()> {
             let nats_url = Arc::new(nats_url);
             let base_branch = Arc::new(base_branch);
             let backend = Arc::new(backend);
+            // Swarm mode has no HTTP server; control_plane_url stays empty
+            let control_plane_url = Arc::new(String::new());
 
             info!(agents = agent_count, backend = %backend, "Starting swarm");
+
+            // Background watchdog: requeue tasks that have been stuck for too long
+            if task_timeout_mins > 0 {
+                let watchdog_store = Arc::clone(&store);
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(60));
+                    loop {
+                        interval.tick().await;
+                        match watchdog_store.requeue_stale_tasks(task_timeout_mins).await {
+                            Ok(ids) if !ids.is_empty() => {
+                                warn!(count = ids.len(), ?ids, "Requeued stale tasks (timeout={task_timeout_mins}m)");
+                            }
+                            Err(e) => error!("Watchdog requeue error: {e}"),
+                            _ => {}
+                        }
+                    }
+                });
+            }
 
             // Spawn up to `agent_count` workers; each worker loops claiming tasks
             let mut handles = Vec::new();
@@ -381,6 +410,7 @@ async fn main() -> Result<()> {
                 let nats_url = Arc::clone(&nats_url);
                 let base_branch = Arc::clone(&base_branch);
                 let backend = Arc::clone(&backend);
+                let control_plane_url = Arc::clone(&control_plane_url);
                 let broadcaster = broadcaster.clone();
 
                 let handle = tokio::spawn(async move {
@@ -393,6 +423,7 @@ async fn main() -> Result<()> {
                         &nats_url,
                         &base_branch,
                         &backend,
+                        &control_plane_url,
                         store,
                         tracker,
                         broadcaster,
@@ -505,6 +536,7 @@ async fn main() -> Result<()> {
             base_branch,
             max_cpu_pct,
             backend,
+            task_timeout_mins,
         } => {
             let store = Arc::new(
                 EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?,
@@ -529,6 +561,28 @@ async fn main() -> Result<()> {
                 });
             }
 
+            // Background watchdog: requeue tasks stuck in claimed/in_progress
+            if task_timeout_mins > 0 {
+                let watchdog_store = Arc::clone(&store);
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_secs(60));
+                    loop {
+                        interval.tick().await;
+                        match watchdog_store.requeue_stale_tasks(task_timeout_mins).await {
+                            Ok(ids) if !ids.is_empty() => {
+                                warn!(count = ids.len(), ?ids, "Requeued stale tasks (timeout={task_timeout_mins}m)");
+                            }
+                            Err(e) => error!("Watchdog requeue error: {e}"),
+                            _ => {}
+                        }
+                    }
+                });
+            }
+
+            // The URL agents will use to write back knowledge/task updates.
+            // Constructed from the bound port so agents always reach this process.
+            let self_url = Arc::new(format!("http://127.0.0.1:{port}"));
+
             // Embedded agent pool — spawn workers that claim tasks and run containers
             if agent_count > 0 {
                 info!(agents = agent_count, image = %image, backend = %backend, "Starting embedded agent pool");
@@ -551,6 +605,7 @@ async fn main() -> Result<()> {
                     let base_branch = Arc::clone(&base_branch);
                     let default_repo = Arc::clone(&default_repo);
                     let backend = Arc::clone(&backend);
+                    let self_url = Arc::clone(&self_url);
                     let broadcaster = broadcaster.clone();
 
                     tokio::spawn(async move {
@@ -565,6 +620,7 @@ async fn main() -> Result<()> {
                             &nats_url_pool,
                             &base_branch,
                             &backend,
+                            &self_url,
                             store,
                             tracker,
                             broadcaster,
@@ -770,6 +826,9 @@ async fn agent_worker(
     nats_url: &str,
     base_branch: &str,
     backend: &str,
+    // URL of this control-plane process, injected into agents as CONTROL_PLANE_URL.
+    // Empty string disables the injection (e.g. standalone `swarm` command).
+    control_plane_url: &str,
     store: Arc<EventStore>,
     tracker: Arc<Mutex<ConflictTracker>>,
     broadcaster: Broadcaster,
@@ -875,6 +934,9 @@ async fn agent_worker(
             if !key.is_empty() {
                 env_extra.push(format!("ANTHROPIC_API_KEY={key}"));
             }
+        }
+        if !control_plane_url.is_empty() {
+            env_extra.push(format!("CONTROL_PLANE_URL={control_plane_url}"));
         }
 
         // Register agent as active (no files yet)
