@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use surrealdb::engine::any::Any;
 use surrealdb::opt::auth::Root;
 use surrealdb::Surreal;
+use tempfile::TempDir;
 
 use crate::events::PipelineEvent;
 use crate::tasks::{Task, TaskStatus};
@@ -34,13 +35,19 @@ impl EventStore {
         Ok(Self { db })
     }
 
-    /// Connect to an in-memory SurrealDB instance (for testing).
-    pub async fn connect_memory() -> Result<Self> {
-        let db = surrealdb::engine::any::connect("mem://")
+    /// Connect to a file-backed SurrealDB instance (for testing).
+    ///
+    /// Creates a temporary directory and opens a `surrealkv://` database there.
+    /// The caller is responsible for keeping the `TempDir` alive; dropping it
+    /// removes the database files.
+    pub async fn connect_temp() -> Result<(Self, tempfile::TempDir)> {
+        let dir = tempfile::tempdir().context("Failed to create temp dir for SurrealDB")?;
+        let path = dir.path().join("test.db");
+        let url = format!("surrealkv://{}", path.display());
+        let db = surrealdb::engine::any::connect(url)
             .await
-            .context("Failed to connect to in-memory SurrealDB")?;
+            .context("Failed to connect to temp SurrealDB")?;
 
-        // In-memory SurrealDB does not require signin
         db.use_ns("clutter")
             .use_db("clutter")
             .await
@@ -48,7 +55,7 @@ impl EventStore {
 
         Self::init_schema(&db).await?;
 
-        Ok(Self { db })
+        Ok((Self { db }, dir))
     }
 
     async fn init_schema(db: &Surreal<Any>) -> Result<()> {
@@ -76,7 +83,8 @@ impl EventStore {
             "DEFINE TABLE IF NOT EXISTS knowledge SCHEMAFULL",
             "DEFINE FIELD IF NOT EXISTS content ON knowledge TYPE string",
             "DEFINE FIELD IF NOT EXISTS source ON knowledge TYPE string",
-            "DEFINE FIELD IF NOT EXISTS tags ON knowledge TYPE array",
+            "DEFINE FIELD IF NOT EXISTS tags ON knowledge TYPE array<string>",
+            "DEFINE FIELD IF NOT EXISTS tags.* ON knowledge TYPE string",
             "DEFINE FIELD IF NOT EXISTS created_at ON knowledge TYPE datetime",
         ];
 
@@ -383,26 +391,24 @@ impl EventStore {
     }
 
     /// List knowledge chunks, optionally filtered by tag, ordered newest first.
+    ///
+    /// Tag filtering is done in Rust after fetching — kv-mem (used in tests)
+    /// does not reliably support `CONTAINS` on array fields.
     pub async fn list_knowledge(&self, tag: Option<&str>, limit: usize) -> Result<Vec<KnowledgeChunk>> {
-        let mut result = if let Some(t) = tag {
-            self.db
-                .query(
-                    "SELECT * FROM knowledge WHERE $tag IN tags
-                     ORDER BY created_at DESC LIMIT $limit",
-                )
-                .bind(("tag", t.to_string()))
-                .bind(("limit", limit))
-                .await
-                .context("Failed to list knowledge")?
-        } else {
-            self.db
-                .query("SELECT * FROM knowledge ORDER BY created_at DESC LIMIT $limit")
-                .bind(("limit", limit))
-                .await
-                .context("Failed to list knowledge")?
-        };
+        // Fetch more than `limit` so that post-filter still honours the limit.
+        let fetch_limit = if tag.is_some() { limit * 20 + 100 } else { limit };
+        let mut result = self.db
+            .query("SELECT * FROM knowledge ORDER BY created_at DESC LIMIT $limit")
+            .bind(("limit", fetch_limit))
+            .await
+            .context("Failed to list knowledge")?;
         let chunks: Vec<KnowledgeChunk> = result.take(0).context("Failed to deserialize knowledge")?;
-        Ok(chunks)
+        let filtered = if let Some(t) = tag {
+            chunks.into_iter().filter(|c| c.tags.iter().any(|s| s == t)).take(limit).collect()
+        } else {
+            chunks.into_iter().take(limit).collect()
+        };
+        Ok(filtered)
     }
 
     /// Search knowledge by keyword (simple CONTAINS search for Phase 3).
@@ -448,8 +454,8 @@ mod tests {
     use crate::events::EventStatus;
     use chrono::Utc;
 
-    async fn test_store() -> EventStore {
-        EventStore::connect_memory().await.unwrap()
+    async fn test_store() -> (EventStore, TempDir) {
+        EventStore::connect_temp().await.unwrap()
     }
 
     fn make_event(agent: &str, stage: &str, status: EventStatus) -> PipelineEvent {
@@ -465,7 +471,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_store_and_retrieve_event() {
-        let store = test_store().await;
+        let (store, _dir) = test_store().await;
         let event = make_event("agent-1", "backend.build", EventStatus::Success);
 
         store.store_event(&event).await.unwrap();
@@ -478,7 +484,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_multiple_events_ordering() {
-        let store = test_store().await;
+        let (store, _dir) = test_store().await;
 
         store
             .store_event(&make_event("agent-1", "clone", EventStatus::Success))
@@ -500,7 +506,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_recent_failures() {
-        let store = test_store().await;
+        let (store, _dir) = test_store().await;
 
         store
             .store_event(&make_event("agent-1", "clone", EventStatus::Success))
@@ -519,7 +525,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_filter_by_agent_id() {
-        let store = test_store().await;
+        let (store, _dir) = test_store().await;
 
         store
             .store_event(&make_event("agent-1", "clone", EventStatus::Success))
@@ -541,7 +547,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_get_all_events_with_limit() {
-        let store = test_store().await;
+        let (store, _dir) = test_store().await;
 
         for i in 0..5 {
             store
@@ -558,7 +564,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_and_list_tasks() {
-        let store = test_store().await;
+        let (store, _dir) = test_store().await;
 
         let t1 = Task::new("implement login");
         let t2 = Task::new("fix build error");
@@ -573,7 +579,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_tasks_by_status() {
-        let store = test_store().await;
+        let (store, _dir) = test_store().await;
 
         store.create_task(&Task::new("open task")).await.unwrap();
 
@@ -586,7 +592,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_knowledge_store_and_search() {
-        let store = test_store().await;
+        let (store, _dir) = test_store().await;
 
         store
             .store_knowledge("NgRx reducers handle state transitions", "task-1", &["ngrx", "angular"])
@@ -603,8 +609,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_knowledge_list_tag_filter() {
+        let (store, _dir) = test_store().await;
+
+        store.store_knowledge("JWT tokens expire after 1h", "task-auth", &["auth", "security"]).await.unwrap();
+        store.store_knowledge("Helm deploy requires --wait", "task-deploy", &["deployment"]).await.unwrap();
+
+        let auth = store.list_knowledge(Some("auth"), 10).await.unwrap();
+        assert_eq!(auth.len(), 1, "auth filter should return 1 chunk (got {:?})", auth.iter().map(|c| &c.tags).collect::<Vec<_>>());
+        assert_eq!(auth[0].source, "task-auth");
+
+        let all = store.list_knowledge(None, 10).await.unwrap();
+        assert_eq!(all.len(), 2, "no filter should return all chunks");
+    }
+
+    #[tokio::test]
     async fn test_complete_task() {
-        let store = test_store().await;
+        let (store, _dir) = test_store().await;
         let id = store.create_task(&Task::new("test patch")).await.unwrap();
 
         store
@@ -621,7 +642,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_claim_task() {
-        let store = test_store().await;
+        let (store, _dir) = test_store().await;
         let id = store.create_task(&Task::new("claimable")).await.unwrap();
 
         let claimed = store.claim_task("agent-1").await.unwrap();

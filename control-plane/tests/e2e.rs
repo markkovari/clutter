@@ -5,6 +5,14 @@
 /// Kubernetes, Docker) are required — those paths are tested via unit tests
 /// or skipped when the service is unavailable.
 ///
+/// Each scenario is annotated with its Gherkin-style behaviour description:
+///
+///   Feature: <feature area>
+///     Scenario: <scenario name>
+///       Given  <precondition>
+///       When   <action>
+///       Then   <expected outcome>
+///
 /// Run with:
 ///   cargo test --test e2e
 ///
@@ -28,12 +36,12 @@ use clutter_control_plane::store::EventStore;
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 /// Spin up control plane on a random port; return (base_url, port).
-async fn start_server() -> (String, u16) {
-    let store = Arc::new(
-        EventStore::connect_memory()
-            .await
-            .expect("in-memory SurrealDB"),
-    );
+/// The returned `tempfile::TempDir` must be kept alive for the duration of the test.
+async fn start_server() -> (String, u16, tempfile::TempDir) {
+    let (store, dir) = EventStore::connect_temp()
+        .await
+        .expect("persistent SurrealDB");
+    let store = Arc::new(store);
     let broadcaster = new_broadcaster();
 
     // Bind to port 0 to get a random available port
@@ -55,7 +63,7 @@ async fn start_server() -> (String, u16) {
     // Give server a moment to accept
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    (base, port)
+    (base, port, dir)
 }
 
 /// POST JSON to `url`, return parsed response body.
@@ -81,20 +89,33 @@ async fn get_json(url: &str) -> (StatusCode, Value) {
 }
 
 // ── Scenario 1: Health check ──────────────────────────────────────────────────
+//
+// Feature: Control plane liveness
+//   Scenario: Health endpoint returns ok
+//     Given  a running control plane server
+//     When   I GET /api/health
+//     Then   the response is 200 OK with body { "status": "ok" }
 
 #[tokio::test]
 async fn scenario_health_check() {
-    let (base, _) = start_server().await;
+    let (base, _, _dir) = start_server().await;
     let (status, body) = get_json(&format!("{base}/api/health")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
 }
 
 // ── Scenario 2: Task lifecycle (create → list → seen in queue) ────────────────
+//
+// Feature: Task queue
+//   Scenario: A created task appears in the open queue
+//     Given  an empty task queue
+//     When   I POST /api/tasks with description "implement feature X"
+//     Then   the response contains a non-empty task id
+//     And    GET /api/tasks returns an array containing the task with status "open"
 
 #[tokio::test]
 async fn scenario_task_lifecycle() {
-    let (base, _) = start_server().await;
+    let (base, _, _dir) = start_server().await;
 
     // Create a task
     let (status, body) = post_json(
@@ -119,10 +140,17 @@ async fn scenario_task_lifecycle() {
 }
 
 // ── Scenario 3: Multiple tasks, PATCH completes a task ───────────────────────
+//
+// Feature: Task queue
+//   Scenario: PATCHing a task with a PR URL marks it done
+//     Given  a task "add pagination" exists with status "open"
+//     When   I PATCH /api/tasks/{id} with pr_url and branch_name
+//     Then   the task status becomes "done"
+//     And    the task has the supplied pr_url and branch_name
 
 #[tokio::test]
 async fn scenario_patch_task_done() {
-    let (base, _) = start_server().await;
+    let (base, _, _dir) = start_server().await;
 
     // Create
     let (_, body) = post_json(
@@ -154,11 +182,20 @@ async fn scenario_patch_task_done() {
     assert_eq!(t["branch_name"], "agent-1/add-pagination");
 }
 
-// ── Scenario 4: Knowledge store + search ─────────────────────────────────────
+// ── Scenario 4: Knowledge search endpoint is reachable ───────────────────────
+//
+// Feature: Knowledge base
+//   Scenario: Keyword search returns an array (may be empty without embedder)
+//     Given  the control plane is running
+//     When   I POST /api/conversation with an assistant turn mentioning "CSRF"
+//     And    I GET /api/knowledge/search?q=CSRF
+//     Then   the response is 200 OK with a JSON array
+//     Note   knowledge is populated by the NATS→embedder pipeline in production;
+//            here we verify the endpoint contract only
 
 #[tokio::test]
 async fn scenario_knowledge_search() {
-    let (base, _) = start_server().await;
+    let (base, _, _dir) = start_server().await;
 
     // Ingest a conversation turn (which gets stored in knowledge via /api/conversation)
     let (status, _) = post_json(
@@ -185,10 +222,18 @@ async fn scenario_knowledge_search() {
 }
 
 // ── Scenario 5: Events list (failures endpoint) ───────────────────────────────
+//
+// Feature: Event history
+//   Scenario: A fresh store has no events or failures
+//     Given  an empty event store
+//     When   I GET /api/events
+//     Then   the response is an empty array
+//     When   I GET /api/events/failures
+//     Then   the response is an empty array
 
 #[tokio::test]
 async fn scenario_events_empty_on_fresh_store() {
-    let (base, _) = start_server().await;
+    let (base, _, _dir) = start_server().await;
 
     let (status, body) = get_json(&format!("{base}/api/events")).await;
     assert_eq!(status, StatusCode::OK);
@@ -200,10 +245,18 @@ async fn scenario_events_empty_on_fresh_store() {
 }
 
 // ── Scenario 6: WebSocket receives TaskUpdate after PATCH ────────────────────
+//
+// Feature: Real-time dashboard
+//   Scenario: Completing a task broadcasts a TaskUpdate WsEvent
+//     Given  a WebSocket client connected to /ws
+//     And    a task exists with status "open"
+//     When   I PATCH the task with pr_url and branch_name
+//     Then   the WebSocket receives a message with type "task_update"
+//     And    the message contains the task id and status "done"
 
 #[tokio::test]
 async fn scenario_ws_receives_task_update() {
-    let (base, port) = start_server().await;
+    let (base, port, _dir) = start_server().await;
     let ws_url = format!("ws://127.0.0.1:{port}/ws");
 
     // Connect WebSocket client
@@ -253,10 +306,18 @@ async fn scenario_ws_receives_task_update() {
 }
 
 // ── Scenario 7: WebSocket receives ConversationTurn ──────────────────────────
+//
+// Feature: Real-time dashboard
+//   Scenario: Posting a conversation turn broadcasts it over WebSocket
+//     Given  a WebSocket client connected to /ws
+//     When   I POST /api/conversation with an assistant turn for agent-7
+//     Then   the WebSocket receives a message with type "conversation_turn"
+//     And    the message has agent_id "agent-7", role "assistant"
+//     And    the content contains "import error"
 
 #[tokio::test]
 async fn scenario_ws_receives_conversation_turn() {
-    let (base, port) = start_server().await;
+    let (base, port, _dir) = start_server().await;
     let ws_url = format!("ws://127.0.0.1:{port}/ws");
 
     let (mut ws, _) = connect_async(&ws_url).await.expect("WS connect");
@@ -296,10 +357,16 @@ async fn scenario_ws_receives_conversation_turn() {
 }
 
 // ── Scenario 8: Concurrent task creation (no duplicate IDs) ──────────────────
+//
+// Feature: Task queue
+//   Scenario: Concurrent task creation produces unique IDs
+//     Given  10 parallel HTTP clients
+//     When   each client POSTs a different task simultaneously
+//     Then   all 10 responses have non-empty, distinct task IDs
 
 #[tokio::test]
 async fn scenario_concurrent_task_creation() {
-    let (base, _) = start_server().await;
+    let (base, _, _dir) = start_server().await;
     let base = Arc::new(base);
 
     let handles: Vec<_> = (0..10)
@@ -327,10 +394,17 @@ async fn scenario_concurrent_task_creation() {
 }
 
 // ── Scenario 9: Task list reflects done status after PATCH ────────────────────
+//
+// Feature: Task queue
+//   Scenario: Completing one task does not affect the other
+//     Given  two tasks "task alpha" and "task beta" both open
+//     When   I PATCH "task alpha" as done
+//     Then   GET /api/tasks shows "task alpha" with status "done"
+//     And    "task beta" remains with status "open"
 
 #[tokio::test]
 async fn scenario_task_list_shows_done_after_patch() {
-    let (base, _) = start_server().await;
+    let (base, _, _dir) = start_server().await;
 
     // Create two tasks
     let (_, b1) = post_json(
@@ -367,13 +441,22 @@ async fn scenario_task_list_shows_done_after_patch() {
 }
 
 // ── Scenario 10: Events filtered by agent ─────────────────────────────────────
+//
+// Feature: Event history
+//   Scenario: Store returns only events for the requested agent
+//     Given  events from agent-alpha (stage "build") and agent-beta (stage "test")
+//     When   I query the store for agent-alpha's events
+//     Then   I receive exactly 1 event with stage "build"
+//     When   I query the store for agent-beta's events
+//     Then   I receive exactly 1 event with status "failed" and error "flaky"
 
 #[tokio::test]
 async fn scenario_events_filtered_by_agent() {
-    let (base, _) = start_server().await;
+    let (base, _, _dir) = start_server().await;
     let store = Arc::new(
-        clutter_control_plane::store::EventStore::connect_memory()
+        clutter_control_plane::store::EventStore::connect_temp()
             .await
+            .map(|(s, _d)| s)
             .unwrap(),
     );
 
@@ -410,14 +493,19 @@ async fn scenario_events_filtered_by_agent() {
 }
 
 // ── Scenario 11: GET /api/events?agent= HTTP filter ──────────────────────────
+//
+// Feature: Event history
+//   Scenario: HTTP agent filter returns only matching events
+//     Given  events stored for agent-x and agent-y
+//     When   I GET /api/events?agent=agent-x
+//     Then   the response contains exactly 1 event with agent_id "agent-x"
 
 #[tokio::test]
 async fn scenario_events_http_agent_filter() {
-    let store = Arc::new(
-        clutter_control_plane::store::EventStore::connect_memory()
-            .await
-            .unwrap(),
-    );
+    let (store_inner, _dir) = clutter_control_plane::store::EventStore::connect_temp()
+        .await
+        .unwrap();
+    let store = Arc::new(store_inner);
     let broadcaster = clutter_control_plane::broadcast::new_broadcaster();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -470,14 +558,19 @@ async fn scenario_events_http_agent_filter() {
 }
 
 // ── Scenario 12: GET /api/events/failures returns only failed events ──────────
+//
+// Feature: Event history
+//   Scenario: Failures endpoint excludes successful events
+//     Given  one successful event (stage "build") and one failed event (stage "test", error "OOM")
+//     When   I GET /api/events/failures
+//     Then   the response contains exactly 1 event with stage "test" and error "OOM"
 
 #[tokio::test]
 async fn scenario_failures_endpoint_filters_correctly() {
-    let store = Arc::new(
-        clutter_control_plane::store::EventStore::connect_memory()
-            .await
-            .unwrap(),
-    );
+    let (store_inner, _dir) = clutter_control_plane::store::EventStore::connect_temp()
+        .await
+        .unwrap();
+    let store = Arc::new(store_inner);
     let broadcaster = clutter_control_plane::broadcast::new_broadcaster();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -529,10 +622,21 @@ async fn scenario_failures_endpoint_filters_correctly() {
 }
 
 // ── Scenario 13: Store claim → start → complete full lifecycle ────────────────
+//
+// Feature: Task queue
+//   Scenario: Full task lifecycle from open to done
+//     Given  a task "lifecycle test" in status "open"
+//     When   agent-1 claims the task
+//     Then   the task status becomes "claimed" with claimed_by "agent-1"
+//     And    agent-2 cannot claim any task (queue empty for agent-2)
+//     When   agent-1 starts the task
+//     Then   the task status becomes "in_progress"
+//     When   agent-1 completes the task with a PR URL
+//     Then   the task status becomes "done" with the supplied pr_url
 
 #[tokio::test]
 async fn scenario_store_claim_start_complete_lifecycle() {
-    let store = clutter_control_plane::store::EventStore::connect_memory()
+    let (store, _dir) = clutter_control_plane::store::EventStore::connect_temp()
         .await
         .unwrap();
 
@@ -570,10 +674,17 @@ async fn scenario_store_claim_start_complete_lifecycle() {
 }
 
 // ── Scenario 14: Store fail path ──────────────────────────────────────────────
+//
+// Feature: Task queue
+//   Scenario: Failing a task records the reason
+//     Given  a task "doomed task" in status "open"
+//     When   the task is marked failed with reason "timeout after 10m"
+//     Then   the task status becomes "failed"
+//     And    the result field equals "timeout after 10m"
 
 #[tokio::test]
 async fn scenario_store_fail_task() {
-    let store = clutter_control_plane::store::EventStore::connect_memory()
+    let (store, _dir) = clutter_control_plane::store::EventStore::connect_temp()
         .await
         .unwrap();
 
@@ -592,10 +703,16 @@ async fn scenario_store_fail_task() {
 }
 
 // ── Scenario 15: Knowledge store + limit ─────────────────────────────────────
+//
+// Feature: Knowledge base
+//   Scenario: Search respects the limit parameter
+//     Given  5 knowledge chunks all containing the word "token"
+//     When   I search for "token" with limit=3
+//     Then   the response contains exactly 3 chunks
 
 #[tokio::test]
 async fn scenario_knowledge_limit_respected() {
-    let store = clutter_control_plane::store::EventStore::connect_memory()
+    let (store, _dir) = clutter_control_plane::store::EventStore::connect_temp()
         .await
         .unwrap();
 
@@ -615,10 +732,17 @@ async fn scenario_knowledge_limit_respected() {
 }
 
 // ── Scenario 16: WebSocket receives AgentStatus broadcast ─────────────────────
+//
+// Feature: Real-time dashboard
+//   Scenario: WebSocket delivers correctly typed JSON events
+//     Given  a WebSocket client connected to /ws
+//     When   a conversation turn is posted for "agent-status-test"
+//     Then   the WebSocket receives a message with a non-null "type" field
+//     And    the "type" field equals "conversation_turn"
 
 #[tokio::test]
 async fn scenario_ws_receives_agent_status() {
-    let (base, port) = start_server().await;
+    let (base, port, _dir) = start_server().await;
     let ws_url = format!("ws://127.0.0.1:{port}/ws");
 
     let (mut ws, _) = connect_async(&ws_url).await.expect("WS connect");
@@ -663,11 +787,17 @@ async fn scenario_ws_receives_agent_status() {
     }
 }
 
-// ── Scenario 17: PATCH unknown task returns 500 (store is silent) ─────────────
+// ── Scenario 17: PATCH unknown task returns 200 (store is silent) ─────────────
+//
+// Feature: Task queue
+//   Scenario: PATCHing a non-existent task ID is a silent no-op
+//     Given  an empty task store
+//     When   I PATCH /api/tasks/nonexistent-id-000 with a pr_url
+//     Then   the response is 200 OK (store silently no-ops; no error propagated)
 
 #[tokio::test]
 async fn scenario_patch_unknown_task_is_silent() {
-    let (base, _) = start_server().await;
+    let (base, _, _dir) = start_server().await;
     let client = reqwest::Client::new();
 
     // complete_task on a nonexistent ID — store silently does nothing, handler returns 200
@@ -683,10 +813,17 @@ async fn scenario_patch_unknown_task_is_silent() {
 }
 
 // ── Scenario 18: Multiple WS clients all receive the same broadcast ───────────
+//
+// Feature: Real-time dashboard
+//   Scenario: A broadcast event reaches all connected WebSocket clients
+//     Given  two WebSocket clients (ws1, ws2) both connected to /ws
+//     When   a conversation turn is posted for "broadcast-agent"
+//     Then   ws1 receives a "conversation_turn" message with agent_id "broadcast-agent"
+//     And    ws2 receives the same message
 
 #[tokio::test]
 async fn scenario_ws_fan_out_to_multiple_clients() {
-    let (base, port) = start_server().await;
+    let (base, port, _dir) = start_server().await;
     let ws_url = format!("ws://127.0.0.1:{port}/ws");
 
     let (mut ws1, _) = connect_async(&ws_url).await.expect("WS1 connect");
@@ -724,4 +861,145 @@ async fn scenario_ws_fan_out_to_multiple_clients() {
     );
     assert!(got1, "ws1 should receive the broadcast");
     assert!(got2, "ws2 should receive the broadcast");
+}
+
+// ── Scenario 19: POST /api/knowledge persists a chunk ────────────────────────
+//
+// Feature: Knowledge base
+//   Scenario: An agent (or user) can write a knowledge chunk via the API
+//     Given  an empty knowledge store
+//     When   I POST /api/knowledge with content, source, and tags ["auth", "fix"]
+//     Then   the response is 201 Created
+//     And    GET /api/knowledge returns an array containing the written chunk
+//     And    the chunk has the correct content and source
+
+#[tokio::test]
+async fn scenario_knowledge_post_and_list() {
+    let (base, _, _dir) = start_server().await;
+
+    // Write a knowledge chunk
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(&format!("{base}/api/knowledge"))
+        .json(&serde_json::json!({
+            "content": "Always run db.migrate() before deploying — skipping it caused the prod outage.",
+            "source": "task-99",
+            "tags": ["database", "deployment", "lesson"]
+        }))
+        .send()
+        .await
+        .expect("POST /api/knowledge");
+    assert_eq!(
+        resp.status().as_u16(),
+        201,
+        "POST /api/knowledge should return 201 Created"
+    );
+
+    // List all knowledge — chunk should appear
+    let (status, body) = get_json(&format!("{base}/api/knowledge")).await;
+    assert_eq!(status, StatusCode::OK);
+    let arr = body.as_array().expect("list should be an array");
+    assert!(!arr.is_empty(), "knowledge list should contain the written chunk");
+
+    let found = arr.iter().any(|c| {
+        c["source"] == "task-99"
+            && c["content"]
+                .as_str()
+                .map(|s| s.contains("db.migrate"))
+                .unwrap_or(false)
+    });
+    assert!(found, "the written chunk should appear in the list");
+}
+
+// ── Scenario 20: GET /api/knowledge?tag= filters by tag ──────────────────────
+//
+// Feature: Knowledge base
+//   Scenario: Tag filter returns only chunks with the requested tag
+//     Given  two knowledge chunks: one tagged ["auth"] and one tagged ["deployment"]
+//     When   I GET /api/knowledge?tag=auth
+//     Then   the response contains only the chunk tagged "auth"
+//     And    the chunk tagged "deployment" is not included
+
+#[tokio::test]
+async fn scenario_knowledge_tag_filter() {
+    let (base, _, _dir) = start_server().await;
+    let client = reqwest::Client::new();
+
+    // Write two chunks with different tags
+    client
+        .post(&format!("{base}/api/knowledge"))
+        .json(&serde_json::json!({
+            "content": "JWT tokens expire after 1h — always refresh before submitting PRs.",
+            "source": "task-auth-1",
+            "tags": ["auth", "security"]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    client
+        .post(&format!("{base}/api/knowledge"))
+        .json(&serde_json::json!({
+            "content": "Helm deploy requires --wait so rollout errors surface immediately.",
+            "source": "task-deploy-1",
+            "tags": ["deployment", "helm"]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // Filter by tag "auth"
+    let (status, body) = get_json(&format!("{base}/api/knowledge?tag=auth")).await;
+    assert_eq!(status, StatusCode::OK);
+    let arr = body.as_array().expect("should be an array");
+    assert_eq!(arr.len(), 1, "only the auth-tagged chunk should be returned");
+    assert_eq!(arr[0]["source"], "task-auth-1");
+
+    // Filter by tag "deployment"
+    let (_, body) = get_json(&format!("{base}/api/knowledge?tag=deployment")).await;
+    let arr = body.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["source"], "task-deploy-1");
+}
+
+// ── Scenario 21: Knowledge write-then-search round-trip ──────────────────────
+//
+// Feature: Knowledge base
+//   Scenario: A chunk written via POST /api/knowledge is found by keyword search
+//     Given  a knowledge chunk written via POST containing the word "SurrealDB"
+//     When   I GET /api/knowledge/search?q=SurrealDB
+//     Then   the response contains the chunk with the correct source
+//     And    searching for an unrelated term returns an empty array
+
+#[tokio::test]
+async fn scenario_knowledge_write_then_search_roundtrip() {
+    let (base, _, _dir) = start_server().await;
+    let client = reqwest::Client::new();
+
+    client
+        .post(&format!("{base}/api/knowledge"))
+        .json(&serde_json::json!({
+            "content": "SurrealDB claim_task uses WHERE status='open' to prevent double-claiming.",
+            "source": "task-store-fix",
+            "tags": ["database", "concurrency"]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // Search for the written content
+    let (status, body) = get_json(&format!("{base}/api/knowledge/search?q=SurrealDB&limit=5")).await;
+    assert_eq!(status, StatusCode::OK);
+    let arr = body.as_array().expect("should be an array");
+    assert!(!arr.is_empty(), "search should find the written chunk");
+    assert_eq!(arr[0]["source"], "task-store-fix");
+
+    // Unrelated term returns empty
+    let (status, body) = get_json(&format!("{base}/api/knowledge/search?q=completely-unrelated-xyz")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body.as_array().unwrap().len(),
+        0,
+        "unrelated search should return empty array"
+    );
 }
