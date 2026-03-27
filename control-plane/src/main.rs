@@ -160,6 +160,10 @@ enum Commands {
 
         #[arg(long, env = "SURREAL_PASS", default_value = "root")]
         surreal_pass: String,
+
+        /// NATS URL to subscribe for live pipeline events (optional)
+        #[arg(long, env = "NATS_URL")]
+        nats_url: Option<String>,
     },
 
     /// Phase 3: Query the knowledge layer
@@ -453,11 +457,34 @@ async fn main() -> Result<()> {
             surreal_url,
             surreal_user,
             surreal_pass,
+            nats_url,
         } => {
             let store = Arc::new(
                 EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?,
             );
             let broadcaster = new_broadcaster();
+
+            // If NATS is available, subscribe to pipeline events and fan them
+            // out over the WebSocket broadcaster so the dashboard sees them live.
+            if let Some(ref nurl) = nats_url {
+                let nurl = nurl.clone();
+                let surreal_url = surreal_url.clone();
+                let surreal_user = surreal_user.clone();
+                let surreal_pass = surreal_pass.clone();
+                let bc = broadcaster.clone();
+                tokio::spawn(async move {
+                    if let Ok(sub_store) =
+                        EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await
+                    {
+                        if let Err(e) =
+                            crate::nats::subscribe_store_and_broadcast(&nurl, sub_store, bc).await
+                        {
+                            error!("NATS subscriber error: {e}");
+                        }
+                    }
+                });
+            }
+
             dashboard::serve(store, broadcaster, port).await
         }
 
@@ -721,6 +748,7 @@ async fn agent_worker(
         let env_extra = vec![
             format!("AGENT_ID={agent_id}"),
             format!("TASK_ID={task_id}"),
+            format!("TASK_DESCRIPTION={}", task.description),
             format!("NATS_URL={nats_url}"),
             format!("GIT_BRANCH={branch}"),
         ];
