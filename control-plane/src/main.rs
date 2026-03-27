@@ -922,12 +922,19 @@ async fn agent_worker(
         //   ~/.ssh     → SSH key for git clone/push and gh CLI
         // ANTHROPIC_API_KEY is forwarded if explicitly set in the host env
         // (e.g. CI / headless setups without a keychain).
+        // Replace localhost with host.docker.internal for URLs passed into containers.
+        // On macOS/Windows, containers can't reach host services via localhost.
+        let docker_nats = nats_url.replace("localhost", "host.docker.internal")
+            .replace("127.0.0.1", "host.docker.internal");
+        let docker_cp_url = control_plane_url.replace("localhost", "host.docker.internal")
+            .replace("127.0.0.1", "host.docker.internal");
+
         let mut env_extra = vec![
             format!("AGENT_ID={agent_id}"),
             format!("TASK_ID={task_id}"),
             format!("TASK_DESCRIPTION={}", task.description),
             format!("REPO_URL={effective_repo}"),
-            format!("NATS_URL={nats_url}"),
+            format!("NATS_URL={docker_nats}"),
             format!("GIT_BRANCH={branch}"),
         ];
         if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
@@ -936,7 +943,7 @@ async fn agent_worker(
             }
         }
         if !control_plane_url.is_empty() {
-            env_extra.push(format!("CONTROL_PLANE_URL={control_plane_url}"));
+            env_extra.push(format!("CONTROL_PLANE_URL={docker_cp_url}"));
         }
 
         // Register agent as active (no files yet)
