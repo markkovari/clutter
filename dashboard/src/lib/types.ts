@@ -1,7 +1,17 @@
+export interface Project {
+  id: string | null;
+  name: string;
+  repo_url: string;
+  description: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface Task {
   id: string | null;
   description: string;
   repo_url: string | null;
+  project_id: string | null;
   status: "open" | "claimed" | "in_progress" | "done" | "failed";
   claimed_by: string | null;
   result: string | null;

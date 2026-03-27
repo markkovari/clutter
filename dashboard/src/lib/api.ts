@@ -1,4 +1,4 @@
-import type { Task, PipelineEvent, KnowledgeChunk } from "./types";
+import type { Task, Project, PipelineEvent, KnowledgeChunk } from "./types";
 
 const BASE = "";
 
@@ -9,6 +9,30 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  projects: {
+    list: () => json<Project[]>("/api/projects"),
+    get: (id: string) => json<Project>(`/api/projects/${id}`),
+    create: (name: string, repo_url: string, description?: string) =>
+      json<{ id: string }>("/api/projects", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, repo_url, ...(description ? { description } : {}) }),
+      }),
+    update: (id: string, body: { name?: string; repo_url?: string; description?: string | null }) =>
+      fetch(`${BASE}/api/projects/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    delete: (id: string) => fetch(`${BASE}/api/projects/${id}`, { method: "DELETE" }),
+    tasks: (id: string) => json<Task[]>(`/api/projects/${id}/tasks`),
+    createTask: (projectId: string, description: string) =>
+      json<{ id: string }>(`/api/projects/${projectId}/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ description }),
+      }),
+  },
   tasks: {
     list: () => json<Task[]>("/api/tasks"),
     get: (id: string) => json<Task>(`/api/tasks/${id}`),
