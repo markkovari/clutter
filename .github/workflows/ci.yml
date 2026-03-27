@@ -57,15 +57,17 @@ jobs:
         with:
           node-version: "22"
 
-      - run: npm install
+      - run: npm ci
+      - run: npx oxlint src/
       - run: npm run build
 
   docker:
-    name: Docker (${{ matrix.image }})
+    name: Docker (${{ matrix.image.name }})
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [rust, dashboard]
     strategy:
+      fail-fast: false
       matrix:
         image:
           - name: control-plane
