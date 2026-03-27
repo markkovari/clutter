@@ -54,8 +54,9 @@ impl AgentContainer {
         // Mount kubeconfig so helm/kubectl inside the agent hits the host cluster.
         try_mount(home.join(".kube").join("config"), "/root/.kube/config", "ro");
 
-        // Mount gh auth so the agent can push branches and create PRs without a token.
-        try_mount(home.join(".config").join("gh"), "/root/.config/gh", "ro");
+        // Mount SSH keys so the agent can clone/push via SSH without any token.
+        // git is configured (in the Dockerfile) to rewrite https → ssh for github.com.
+        try_mount(home.join(".ssh"), "/root/.ssh", "ro");
 
         // Mount Docker socket so the agent can build images for the cluster.
         binds.push("/var/run/docker.sock:/var/run/docker.sock".to_string());

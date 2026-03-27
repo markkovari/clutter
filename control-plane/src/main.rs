@@ -840,20 +840,11 @@ async fn agent_worker(
         let container_name = format!("clutter-{agent_id}-{}", &task_id[..task_id.len().min(8)]);
 
         // Pass task metadata into the container.
-        // GH_TOKEN: try `gh auth token` first; fall back to GITHUB_TOKEN env var.
-        // This is needed because gh often stores the token in the macOS Keychain
-        // rather than in ~/.config/gh/hosts.yml, so the mounted directory is empty.
-        let gh_token = std::process::Command::new("gh")
-            .args(["auth", "token"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| std::env::var("GITHUB_TOKEN").ok())
-            .or_else(|| std::env::var("GH_TOKEN").ok())
-            .unwrap_or_default();
-
+        // Auth is handled via host mounts (no tokens needed):
+        //   ~/.claude  → Claude Code session (OAuth, not API key)
+        //   ~/.ssh     → SSH key for git clone/push and gh CLI
+        // ANTHROPIC_API_KEY is forwarded if explicitly set in the host env
+        // (e.g. CI / headless setups without a keychain).
         let mut env_extra = vec![
             format!("AGENT_ID={agent_id}"),
             format!("TASK_ID={task_id}"),
@@ -862,8 +853,10 @@ async fn agent_worker(
             format!("NATS_URL={nats_url}"),
             format!("GIT_BRANCH={branch}"),
         ];
-        if !gh_token.is_empty() {
-            env_extra.push(format!("GH_TOKEN={gh_token}"));
+        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+            if !key.is_empty() {
+                env_extra.push(format!("ANTHROPIC_API_KEY={key}"));
+            }
         }
 
         let container = match AgentContainer::start(image, effective_repo, &container_name, volumes, &env_extra).await {

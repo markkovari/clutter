@@ -152,13 +152,60 @@ has_helm()    { command -v helm &>/dev/null; }
 claude_run() {
     local prompt="$1"
     stream_conversation "user" "$prompt"
-    local response
-    response=$(claude --print \
+
+    # Capture full text output while streaming JSON events to NATS in real-time.
+    # --bare             : skip hooks, keychain reads, CLAUDE.md discovery — clean sandbox
+    # --dangerously-skip-permissions : no interactive prompts in container
+    # --output-format stream-json : emits one JSON object per line so we can relay turns live
+    local tmp_response; tmp_response=$(mktemp)
+    local full_text=""
+
+    claude --print \
+        --bare \
+        --dangerously-skip-permissions \
         --allowedTools "Bash,Read,Write,Edit,Glob,Grep" \
         --max-turns 30 \
-        "$prompt" 2>&1) || true
-    stream_conversation "assistant" "$response"
-    echo "$response"
+        --output-format stream-json \
+        "$prompt" 2>&1 | while IFS= read -r line; do
+            # Each line is a JSON event; extract text content for the final summary
+            # and relay assistant messages to NATS immediately.
+            msg_type=$(echo "$line" | python3 -c "
+import sys, json
+try:
+    d = json.loads(sys.stdin.read())
+    print(d.get('type',''))
+except: print('')
+" 2>/dev/null)
+
+            if [ "$msg_type" = "assistant" ]; then
+                content=$(echo "$line" | python3 -c "
+import sys, json
+try:
+    d = json.loads(sys.stdin.read())
+    blocks = d.get('message', {}).get('content', [])
+    texts = [b.get('text','') for b in blocks if b.get('type')=='text']
+    print('\n'.join(texts))
+except: pass
+" 2>/dev/null)
+                [ -n "$content" ] && echo "$content" >> "$tmp_response"
+                [ -n "$NATS_URL" ] && stream_conversation "assistant" "$content"
+            fi
+        done || true
+
+    full_text=$(cat "$tmp_response" 2>/dev/null || echo "")
+    rm -f "$tmp_response"
+
+    # If streaming produced nothing (e.g. --bare + keychain issue), fall back to plain mode.
+    if [ -z "$full_text" ]; then
+        full_text=$(claude --print \
+            --dangerously-skip-permissions \
+            --allowedTools "Bash,Read,Write,Edit,Glob,Grep" \
+            --max-turns 30 \
+            "$prompt" 2>&1) || true
+        stream_conversation "assistant" "$full_text"
+    fi
+
+    echo "$full_text"
 }
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -177,12 +224,11 @@ t0=$(date +%s)
 [ -z "${REPO_URL:-}" ] && fail "clone" "REPO_URL is not set"
 
 log "Cloning $REPO_URL ..."
-# If GH_TOKEN is set (passed from host), use it for HTTPS auth.
-# This covers the common case where gh auth uses the macOS Keychain
-# and the ~/.config/gh mount doesn't carry the token.
+# Git is configured (Dockerfile) to rewrite https://github.com/ → git@github.com:
+# so SSH key (mounted from host ~/.ssh) is used automatically — no token needed.
+# If GH_TOKEN is set as a fallback (e.g. CI), configure it too.
 if [ -n "${GH_TOKEN:-}" ]; then
-    git config --global credential.helper "store"
-    git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+    export GITHUB_TOKEN="${GH_TOKEN}"
 fi
 clone_out=$(git clone --depth 50 "$REPO_URL" "$REPO_DIR" 2>&1) \
     || fail "clone" "$clone_out"

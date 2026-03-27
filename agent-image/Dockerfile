@@ -57,10 +57,16 @@ RUN ARCH=$(dpkg --print-architecture) \
 # Claude CLI (claude-code)
 RUN npm install -g @anthropic-ai/claude-code
 
-# Git config for commits
+# Git config for commits.
+# Rewrite https://github.com/ → git@github.com: so all git operations
+# use the mounted SSH key — no tokens or credentials needed at runtime.
 RUN git config --global user.email "agent@clutter.local" \
     && git config --global user.name "Clutter Agent" \
-    && git config --global credential.helper "!gh auth git-credential"
+    && git config --global url."git@github.com:".insteadOf "https://github.com/" \
+    && git config --global core.sshCommand "ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+
+# gh CLI: use SSH for git operations so it also uses the mounted key.
+RUN gh config set git_protocol ssh --host github.com 2>/dev/null || true
 
 RUN mkdir -p /workspace /charts
 WORKDIR /workspace
