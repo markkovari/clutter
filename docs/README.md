@@ -1,56 +1,95 @@
 # Parallel Agent Orchestration System
 
-A multi-phase system for running multiple AI agents in isolated environments, coordinated via NATS and SurrealDB, with a unified dashboard for oversight.
-
-## Vision
-
-Run multiple Claude sessions in parallel — each with its own isolated environment (database, frontend, backend, playwright tests) — coordinated by a central control plane. Agents share knowledge, avoid duplicate work, and surface blockers to a human operator via a dashboard and notifications.
+Run multiple Claude sessions in parallel — each with its own isolated K8s namespace (databases, frontend, backend, Helm tests) — coordinated by a central control plane. Agents share knowledge, avoid duplicate work, stream conversation logs to a live dashboard, and raise PRs automatically.
 
 ## Architecture Overview
+
 ```
-Control Plane (Rust binary on cloud VM)
+Control Plane (Rust / Axum)
 ├── Task Queue (SurrealDB)
-├── Event Bus (NATS)
-├── Knowledge Layer (SurrealDB with vector search)
-├── Dashboard (TypeScript/React)
-└── Agent Manager
-    ├── Agent 1 (Docker container, isolated workspace)
-    ├── Agent 2 (Docker container, isolated workspace)
-    └── Agent N (Docker container, isolated workspace)
+├── Event Bus (NATS JetStream)
+├── Knowledge Layer (SurrealDB + vector embeddings)
+├── Dashboard (React + WebSocket)
+├── K8s Namespace Provisioner (kube-rs)
+└── Agent Pods (airgapped K8s namespaces)
+    ├── Agent 1 — clone → build → helm test → claude fix → PR
+    ├── Agent 2 — (same loop, different task)
+    └── Agent N
 ```
 
 ## Tech Stack
 
 | Component | Technology |
 |-----------|-----------|
-| Control plane | Rust (single binary) |
-| Dashboard | TypeScript / React |
-| Event bus | NATS |
-| Storage | SurrealDB (structured + vector) |
-| Orchestration | Docker Compose → Kubernetes |
-| Repos | Monorepo per project |
+| Control plane | Rust (Axum 0.7, tokio, kube-rs 0.97) |
+| Dashboard | TypeScript / React 18 / Vite (WebSocket live) |
+| Event bus | NATS JetStream |
+| Storage | SurrealDB v2 (structured + vector) |
+| Embedder | Python 3.12 async (nats-py, httpx, surrealdb) |
+| Orchestration | Helm 3 (app charts + system chart) |
+| K8s | OrbStack local / k3s / EKS (same Helm chart) |
+| Agent brain | `claude` CLI (`@anthropic-ai/claude-code`) |
+| PR creation | `gh` CLI (pre-authenticated) |
 
 ## Phases
 
-- [Phase 1 — Single Agent, Local](./PHASE_1.md)
-- [Phase 2 — Persistence & Event Log](./PHASE_2.md)
-- [Phase 3 — Multi-Agent Coordination](./PHASE_3.md)
-- [Phase 4 — Optimization & Scale](./PHASE_4.md)
+| Phase | Status | Description |
+|-------|--------|-------------|
+| [Phase 1](./PHASE_1.md) | Done | Single agent, local Docker, file-based state |
+| [Phase 2](./PHASE_2.md) | Done | NATS event streaming, SurrealDB persistence |
+| [Phase 3](./PHASE_3.md) | Done | Multi-agent swarm, K8s namespaces, live dashboard, embedder |
+| [Phase 4](./PHASE_4.md) | Partial | CPU ceiling, build cache; ConfigMap/Secret injection pending |
 
-## Effort Estimates (with AI assistance)
+## Quickstart (local)
 
-| Phase | Hours |
-|-------|-------|
-| Phase 1 | 40–60h |
-| Phase 2 | 30–40h |
-| Phase 3 | 80–120h |
-| Phase 4 | TBD |
+```bash
+# 1. Start backing services
+docker compose up -d
+
+# 2. Control plane (with NATS subscriber for live dashboard events)
+cd control-plane
+cargo run -- serve --nats-url nats://localhost:4222
+
+# 3. Embedder
+cd embedder && pip install -r requirements.txt && python embedder.py
+
+# 4. Dashboard UI
+cd dashboard && npm install && npm run dev
+# → http://localhost:5173
+
+# 5. Add tasks and start a swarm
+cargo run -- tasks add "fix failing karma tests"
+cargo run -- tasks add "add input validation to the form"
+cargo run -- swarm \
+  --repo https://github.com/markkovari/ngrx-todo \
+  --agents 2 \
+  --nats-url nats://localhost:4222
+```
+
+## Quickstart (OrbStack K8s)
+
+```bash
+# Build images
+docker build -t clutter-control-plane ./control-plane
+docker build -t clutter-dashboard     ./dashboard
+docker build -t clutter-embedder      ./embedder
+
+# Deploy
+helm upgrade --install clutter ./helm/clutter \
+  -f helm/values/clutter-orbstack.yaml \
+  --set surrealdb.password=dev
+
+# Access
+kubectl port-forward svc/clutter-control-plane 3001:80 &
+kubectl port-forward svc/clutter-dashboard     8080:80 &
+open http://localhost:8080
+```
 
 ## Documentation
 
-- [Architecture](./ARCHITECTURE.md) — Component diagrams, state machines, data flows
+- [Architecture](./ARCHITECTURE.md) — Component diagrams, data flows, K8s isolation model
 - [Glossary](./GLOSSARY.md) — Authoritative term definitions
-- [Orchestration Spec](./ORCHESTRATION_SPEC.md) — `orchestration.toml` schema and examples
+- [Orchestration Spec](./ORCHESTRATION_SPEC.md) — `orchestration.toml` schema
 - [Contributing](./CONTRIBUTING.md) — Branch naming, commit style, PR flow
 - Architecture Decision Records:
   - [ADR-001: Rust Control Plane](./adr/001-rust-control-plane.md)
@@ -59,14 +98,3 @@ Control Plane (Rust binary on cloud VM)
   - [ADR-004: Docker Isolation](./adr/004-docker-isolation.md)
   - [ADR-005: Monorepo Pattern](./adr/005-monorepo-pattern.md)
   - [ADR-006: File State before Events](./adr/006-file-state-before-events.md)
-
-## Key Design Decisions
-
-- **Pluggable backends**: Docker Compose for local/single-node, Kubernetes for multi-node bare metal
-- **No direct agent-to-agent talk**: Coordination via SurrealDB state + NATS events only
-- **Work stealing**: Agents subscribe to task queue via SurrealDB LIVE queries, claim work, publish progress
-- **Isolated workspaces**: Each agent container clones its own monorepo — no shared volumes, no git collisions
-- **Port isolation**: Docker network namespace per agent; playwright runs inside the container
-- **Centralized embedder**: Agents queue conversation chunks, one embedder batches and stores in SurrealDB vector
-- **Long-running sessions**: All processes persist on homelab/VM independent of laptop connection
-- **Monorepo**: Single repo per project avoids drift; agents commit to branches, control plane creates PRs

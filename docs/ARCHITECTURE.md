@@ -1,220 +1,152 @@
 # Architecture
 
-This document describes the system's components, their interactions, data flows, and isolation model in detail. For term definitions, see [GLOSSARY.md](./GLOSSARY.md). For the rationale behind technology choices, see the [ADRs](./adr/).
+This document describes the system's components, interactions, data flows, and isolation model. For term definitions, see [GLOSSARY.md](./GLOSSARY.md). For rationale behind technology choices, see the [ADRs](./adr/).
 
 ## Component Diagram
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│                    Host Machine / VM                     │
-│                                                         │
-│  ┌───────────────────────────────────────────────────┐  │
-│  │              Control Plane (Rust)                  │  │
-│  │                                                   │  │
-│  │  ┌──────────┐  ┌──────────┐  ┌───────────────┐   │  │
-│  │  │ Agent    │  │ State    │  │ CLI / Dashboard│   │  │
-│  │  │ Manager  │  │ Poller   │  │ Server         │   │  │
-│  │  └────┬─────┘  └────┬─────┘  └───────────────┘   │  │
-│  └───────┼──────────────┼────────────────────────────┘  │
-│          │              │                                │
-│          │ Docker API   │ read state.json (P1)           │
-│          │              │ NATS subscribe (P2+)           │
-│          ▼              ▼                                │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  │
-│  │  Agent 1     │  │  Agent 2     │  │  Agent N     │  │
-│  │  (Docker)    │  │  (Docker)    │  │  (Docker)    │  │
-│  │              │  │              │  │              │  │
-│  │  /workspace  │  │  /workspace  │  │  /workspace  │  │
-│  │  ├── repo/   │  │  ├── repo/   │  │  ├── repo/   │  │
-│  │  └── state   │  │  └── state   │  │  └── state   │  │
-│  │      .json   │  │      .json   │  │      .json   │  │
-│  └──────────────┘  └──────────────┘  └──────────────┘  │
-│          │                                    │         │
-│          └──────────┐    ┌────────────────────┘         │
-│                     ▼    ▼                              │
-│              ┌──────────────┐    ┌──────────────┐       │
-│              │   NATS       │    │  SurrealDB   │       │
-│              │   (P2+)      │◄──►│  (P2+)       │       │
-│              └──────────────┘    └──────────────┘       │
-│                                         │               │
-│                                  ┌──────┴──────┐        │
-│                                  │  Embedder   │        │
-│                                  │  (P3+)      │        │
-│                                  └─────────────┘        │
-└─────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│                 clutter-system namespace (K8s)               │
+│                                                              │
+│  ┌───────────────────────────────────────────────────────┐   │
+│  │            Control Plane (Rust / Axum)                 │   │
+│  │                                                       │   │
+│  │  ┌──────────┐  ┌──────────┐  ┌─────────────────────┐ │   │
+│  │  │  Swarm   │  │  NATS    │  │  Dashboard API       │ │   │
+│  │  │  Worker  │  │  Sub     │  │  HTTP + WebSocket /ws│ │   │
+│  │  └────┬─────┘  └────┬─────┘  └──────────┬──────────┘ │   │
+│  │       │             │    broadcast chan   │            │   │
+│  └───────┼─────────────┼────────────────────┼────────────┘   │
+│          │             │                    │                 │
+│    K8s API│             │                    │WebSocket        │
+│          ▼             │                    ▼                 │
+│  ┌──────────────┐      │            ┌──────────────┐         │
+│  │  K8s Module  │      │            │  Dashboard   │         │
+│  │  (kube-rs)   │      │            │  (nginx+Vite)│         │
+│  └──────┬───────┘      │            └──────────────┘         │
+│         │ creates ns   │                                      │
+│         ▼              ▼                                      │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐       │
+│  │   NATS       │  │  SurrealDB   │  │   Embedder   │       │
+│  │  (JetStream) │  │  (RocksDB/   │  │  (Python)    │       │
+│  │              │  │   memory)    │  │              │       │
+│  └──────────────┘  └──────────────┘  └──────────────┘       │
+└──────────────────────────────────────────────────────────────┘
 
-P1 = Phase 1 only    P2+ = Phase 2 onward    P3+ = Phase 3 onward
+         K8s provisions agent namespaces:
+
+┌──────────────────────┐   ┌──────────────────────┐
+│  clutter-agent-1     │   │  clutter-agent-2     │
+│  ┌────────────────┐  │   │  ┌────────────────┐  │
+│  │  Agent Pod     │  │   │  │  Agent Pod     │  │
+│  │  (bash loop)   │  │   │  │  (bash loop)   │  │
+│  │  claude CLI    │  │   │  │  claude CLI    │  │
+│  │  helm / kubectl│  │   │  │  helm / kubectl│  │
+│  └────────────────┘  │   │  └────────────────┘  │
+│  NetworkPolicy:      │   │  NetworkPolicy:      │
+│  deny-all except     │   │  deny-all except     │
+│  kube-dns + HTTPS +  │   │  kube-dns + HTTPS +  │
+│  clutter-system      │   │  clutter-system      │
+└──────────────────────┘   └──────────────────────┘
 ```
 
 ## Agent State Machine
 
-An agent transitions through these states during its lifecycle:
-
 ```
-                    ┌─────────────────────┐
-                    │                     │
-                    ▼                     │
-┌─────────┐   ┌─────────┐   ┌─────────┐ │
-│ starting │──►│ cloning │──►│ running │─┘  (retry on transient failure)
-└─────────┘   └────┬────┘   └────┬────┘
-                   │              │
-                   │              ├──────────────────┐
-                   │              │                  │
-                   │              ▼                  ▼
-                   │    ┌──────────────────┐   ┌─────────┐
-                   │    │ waiting_for_input │   │  done   │
-                   │    └────────┬─────────┘   └─────────┘
-                   │             │
-                   │             │ (operator unblocks)
-                   │             ▼
-                   │         ┌─────────┐
-                   └────────►│ failed  │
-                             └─────────┘
-```
-
-| State | Description |
-|-------|-------------|
-| `starting` | Container created, image pulled, environment initialized |
-| `cloning` | Cloning the target monorepo into `/workspace` |
-| `running` | Executing pipeline steps from `orchestration.toml` |
-| `waiting_for_input` | Blocked on human approval (e.g., migration confirmation) |
-| `done` | All pipeline steps completed successfully |
-| `failed` | A step failed irrecoverably, or clone failed |
-
-## Container Lifecycle
-
-```
-Control Plane                          Docker Daemon
-     │                                      │
-     │── docker create (image, env, net) ──►│
-     │◄── container ID ────────────────────│
-     │                                      │
-     │── docker start ─────────────────────►│
-     │                                      │
-     │   ┌──── poll loop ────┐              │
-     │   │ read state.json   │              │  Agent runs pipeline
-     │   │ (or NATS in P2+)  │              │  inside container
-     │   └───────────────────┘              │
-     │                                      │
-     │◄── state: done/failed ──────────────│
-     │                                      │
-     │── docker stop ──────────────────────►│
-     │── docker rm ────────────────────────►│
-     │                                      │
+              ┌─────────────────────┐
+              │                     │ (retry on transient failure)
+              ▼                     │
+┌──────────┐  ┌──────────┐  ┌──────────────┐  ┌────────┐
+│ starting │─►│ cloning  │─►│   running    │─►│  done  │
+└──────────┘  └──────────┘  └──────┬───────┘  └────────┘
+                                   │
+                    ┌──────────────┤
+                    ▼              │
+             ┌────────────┐        │
+             │  claude fix│        │  (each test failure
+             │  iteration │        │   invokes claude)
+             └─────┬──────┘        │
+                   │               │
+                   └───────────────┘ (rebuild + redeploy)
+                   │ (MAX_RETRIES exhausted)
+                   ▼
+              ┌─────────┐
+              │  failed  │
+              └──────────┘
 ```
 
-## Data Flow by Phase
+## Data Flow
 
-### Phase 1: File-Based State
-
-```
-orchestration.toml ──► Agent reads config
-                            │
-                            ▼
-                    Execute pipeline steps
-                            │
-                            ▼
-                    Write /workspace/state.json
-                            │
-                            ▼
-                    Control Plane polls state.json
-                            │
-                            ▼
-                    Display status in terminal
-```
-
-### Phase 2: Event Streaming
+### Agent conversation → dashboard
 
 ```
-Agent executes step ──► Publish event to NATS
-                              │
-                              ▼
-                    Control Plane subscribes
-                              │
-                              ▼
-                    Store event in SurrealDB
-                              │
-                              ▼
-                    CLI queries SurrealDB
+Agent (bash)
+  ├─► POST /api/conversation  ──► Broadcaster ──► /ws WebSocket ──► Browser
+  └─► NATS agent.{id}.conversation
+           └─► Embedder
+                   ├─► chunk text
+                   ├─► embed (Ollama / OpenAI)
+                   └─► SurrealDB knowledge table
 ```
 
-### Phase 3: Multi-Agent Coordination
+### Pipeline events → dashboard
 
 ```
-Operator creates task ──► SurrealDB task queue
-                                │
-                    LIVE query fires to agents
-                                │
-                    Agent claims task (atomic)
-                                │
-                    Agent queries knowledge layer
-                                │
-                    Agent executes pipeline
-                                │
-                    Agent commits to branch, pushes
-                                │
-                    Control Plane creates PR
-                                │
-                    Embedder stores conversation vectors
+Agent (bash)
+  └─► NATS agent.{id}.pipeline
+           └─► Control Plane NATS subscriber
+                   ├─► SurrealDB events table
+                   └─► Broadcaster ──► /ws WebSocket ──► Browser
 ```
 
-## Network Isolation Model
-
-Each agent container runs in its own Docker network namespace:
+### Task lifecycle
 
 ```
-┌─────────────────────────┐
-│  Agent 1 Network        │
-│  ┌────────┐ ┌────────┐  │
-│  │ :3000  │ │ :5432  │  │  (frontend, database)
-│  │frontend│ │postgres│  │
-│  └────────┘ └────────┘  │
-└─────────────────────────┘
-
-┌─────────────────────────┐
-│  Agent 2 Network        │
-│  ┌────────┐ ┌────────┐  │
-│  │ :3000  │ │ :5432  │  │  (same ports, no conflict)
-│  │frontend│ │postgres│  │
-│  └────────┘ └────────┘  │
-└─────────────────────────┘
-
-┌─────────────────────────┐
-│  Shared Network         │
-│  ┌──────┐  ┌──────────┐ │
-│  │ NATS │  │ SurrealDB│ │  (control plane services)
-│  │:4222 │  │ :8000    │ │
-│  └──────┘  └──────────┘ │
-└─────────────────────────┘
+Operator / Dashboard
+  └─► POST /api/tasks
+          └─► SurrealDB tasks table
+                  └─► Swarm worker polls, claims (atomic tx)
+                          └─► K8s: provision namespace + deploy agent pod
+                                  └─► Agent runs feedback loop
+                                          └─► PATCH /api/tasks/:id (PR URL)
+                                                  └─► SurrealDB update
+                                                  └─► WsEvent::TaskUpdate
 ```
 
-Agents connect to the shared network only for NATS/SurrealDB access (Phase 2+). In Phase 1, agents have no external network access — only the control plane reads their state file via Docker volume or `docker cp`.
+## K8s Isolation Model
 
-## Filesystem Layout Inside Agent Container
+Each agent namespace is provisioned by `k8s.rs` with:
+
+| Resource | Purpose |
+|----------|---------|
+| `Namespace` | Isolation boundary |
+| `ServiceAccount` | Agent pod identity |
+| `Role` | get/list/watch/create/update/patch/delete for pods, deployments, services, configmaps, jobs, pvcs |
+| `RoleBinding` | Binds Role to ServiceAccount |
+| `NetworkPolicy` | Deny all ingress/egress except: kube-dns UDP 53, clutter-system namespace, HTTPS egress (TCP 443) |
+
+## Filesystem Layout (Agent Pod)
 
 ```
 /workspace/
-├── state.json                  # Agent status report
-├── orchestration.toml          # Pipeline config (from repo root)
-├── <monorepo contents>/
-│   ├── backend/
-│   ├── frontend/
-│   ├── tests/
-│   └── ...
-└── .cache/                     # Shared build cache mount point
-    ├── cargo/
-    ├── npm/
-    └── nuget/
+├── state.json              # Agent status (read by control plane)
+├── conversation.jsonl      # Append-only turn log
+└── repo/                   # Cloned target repo
+    └── <project files>
+
+/charts/
+└── clutter-app/            # Generic Helm chart for target app
 ```
 
 ## Scaling Path
 
 ```
-Phase 1          Phase 2-3              Phase 4
-─────────        ──────────             ──────────
-Single agent     Docker Compose         Kubernetes (k3s)
-Local only       Single host            Multi-node bare metal
-File state       NATS + SurrealDB       HPA on embedder
-Manual poll      Event-driven           Resource-aware scheduling
-                                        Tailscale mesh between nodes
+Phase 1          Phase 2-3              Phase 4 (planned)
+─────────        ──────────             ──────────────────
+Single agent     OrbStack K8s           k3s multi-node
+Local only       Single host            Multiple bare-metal nodes
+File state       NATS + SurrealDB       HPA (KEDA) on embedder
+Manual poll      Event-driven WS        Resource-aware + queue depth metrics
+No cache         Named volumes          Shared PVC cache
+Plain Docker     Airgapped K8s ns       Vault / ESO for secrets
 ```

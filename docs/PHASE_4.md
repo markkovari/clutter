@@ -1,45 +1,71 @@
 # Phase 4 — Optimization & Scale
 
-**Goal**: Make the system resource-aware, reduce redundant build work, and optionally scale to Kubernetes across bare metal nodes.
+**Status**: PARTIALLY IMPLEMENTED
 
-**Estimated effort**: TBD (depends on phase 3 findings)
+## What's implemented
 
-## Planned work
+- **CPU-ceiling scheduling**: control plane reads `/proc/stat`, withholds new task claims when CPU usage exceeds configurable threshold (`--max-cpu-pct`, default 80)
+- **Build cache volumes**: `docker-compose.yml` defines named volumes `cargo-cache` and `npm-cache`; agent containers can mount these for cross-run cache reuse
+- **K8s deployment**: full Helm chart (`helm/clutter/`) deploying control-plane + NATS + SurrealDB + embedder + dashboard; NetworkPolicy isolation per agent namespace
 
-### Build cache optimization
-- Shared cargo/npm/dotnet cache volumes mounted across all agent containers
-- Reduces cold start time significantly for 5–10 parallel agents
-- Monitor cache hit rates
+## Remaining work
 
-### Resource-aware scheduling
-- Control plane tracks CPU/memory per agent container
-- Task dispatcher respects resource headroom — target ~75–80% utilization
-- Horizontal scaling: spin up more agent containers when capacity available
+### ConfigMap / Secret injection (next priority)
 
-### Kubernetes migration (optional)
-- Control plane runs as a Kubernetes deployment
-- Agents run as Jobs or Pods in isolated namespaces
-- Network policies enforce isolation between agent namespaces
-- Works across multiple bare metal nodes (Mac Mini M4, MacBook Pro M2 Max, Raspberry Pi)
-- Horizontal Pod Autoscaler on embedder service
+Agent containers currently receive all env vars as plain Docker env. This should move to K8s ConfigMaps (non-sensitive config) and Secrets (API keys, tokens) so:
+- Values can be changed without rebuilding images
+- Secrets aren't visible in `docker inspect` or pod specs
+- App Helm charts can declare what they need; control plane creates the ConfigMap before deploying
+
+See [the issue tracked in PHASE_3](./PHASE_3.md) — this is being addressed next.
+
+### Resource-aware scheduling improvements
+
+- Currently only CPU ceiling from `/proc/stat` (Linux only, no-op on macOS)
+- Needs: per-container memory tracking via Docker stats API / K8s resource metrics
+- Desired: Fibonacci back-off when resources are constrained, not hard-stop
 
 ### Embedder scaling
-- Current: single embedder instance, NATS queue, batched writes
-- If throughput becomes a bottleneck: HPA on embedder deployment in Kubernetes
-- Monitor batch queue depth as leading indicator
+
+- Current: single instance, sequential NATS message processing
+- K8s: scale embedder replicas independently; NATS queue groups provide load balancing
+- Monitor queue depth as leading indicator for autoscaling trigger
 
 ### Dashboard enhancements
-- Resource utilization graphs per agent
-- Cost/time estimates per task
-- Historical trend: which types of tasks fail most often
-- Agent performance comparison
+
+- Resource utilization graphs per agent (CPU %, memory MB over time)
+- Knowledge layer search panel (semantic query from UI)
+- Kill/restart individual agent from dashboard
+- Historical trend charts: task failure rate, average iterations to pass
+
+### Multi-node cluster
+
+```
+Single OrbStack K8s
+    └─► k3s on Mac Mini M4 (primary)
+            └─► worker nodes joined via Tailscale mesh
+                    ├─ MacBook Pro M2 Max
+                    └─ Raspberry Pi 5 (CI overflow)
+```
+
+HPA on embedder deployment based on NATS queue depth (custom metrics via KEDA).
 
 ## Migration path
 
-Docker Compose → single-node Kubernetes (k3s on Mac Mini) → multi-node cluster with bare metal nodes joined via Tailscale mesh
+```
+Phase 1-2          Phase 3              Phase 4
+──────────         ──────────           ──────────
+Docker local       OrbStack K8s         k3s multi-node
+File state         NATS + SurrealDB     HPA + KEDA
+Manual poll        Event-driven WS      Resource-aware + KEDA
+No cache           Named volumes        Shared PVC cache
+Plain env          ConfigMap + Secret   Vault / ESO
+```
 
 ## Definition of done
 
-- System runs at 75–80% resource utilization without degradation
-- Build cache reduces agent cold start by >50%
-- Kubernetes deployment works across at least 2 nodes
+- [ ] All env config in ConfigMaps; all secrets in K8s Secrets
+- [ ] Build cache reduces agent cold start by >50% (measured)
+- [ ] Embedder scales horizontally with NATS queue groups
+- [ ] Dashboard shows per-agent resource utilization graphs
+- [ ] System runs at 75-80% utilization without degradation across 2+ nodes

@@ -1,75 +1,161 @@
 # Phase 3 — Multi-Agent Coordination
 
-**Goal**: Run multiple agents in parallel without collisions. Agents share a knowledge layer, claim tasks from a queue, coordinate via NATS, and surface status to a dashboard.
-
-**Estimated effort**: 80–120h with AI assistance
+**Status**: IMPLEMENTED
 
 ## What this phase delivers
 
-- Task queue in SurrealDB — agents subscribe via LIVE queries (SurrealDB watch)
-- Work stealing: agents claim unclaimed tasks, publish claim event to NATS
-- Isolated Docker workspaces per agent (own cloned monorepo, own network namespace)
-- Pre-work context check: agents query SurrealDB vector knowledge before starting
-- Agents commit changes to feature branches, push, control plane creates PRs automatically
-- Basic dashboard (React) showing all agent states, task queue, failures, PRs created
-- Notifications (Slack/email) when agents block or need approval
-- Timeout + failure reporting for deadlocked agents
+- Task queue in SurrealDB — agents pull via polling, claim with atomic transactions
+- Work stealing: agents claim open tasks, mark `in_progress`, progress tracked per agent
+- Isolated K8s namespaces per agent (Helm-deployed, airgapped with NetworkPolicy)
+- Pre-work context check: agents query SurrealDB knowledge layer before starting
+- Full autonomous feedback loop: `helm deploy → helm test → claude fix → rebuild → repeat`
+- Agents commit to feature branches, push, create PRs via `gh` CLI automatically
+- Live dashboard (React + WebSocket) showing per-agent conversation logs, task queue, failures
+- Embedder service subscribes to NATS `agent.*.conversation`, chunks turns, embeds via Ollama or OpenAI, writes vectors to SurrealDB
+- Conflict detection: control plane tracks touched files across concurrent agents, warns on overlap
+- NATS pipeline events fan-out to WebSocket dashboard in real time
 
-## Task schema
-```sql
-DEFINE TABLE tasks SCHEMAFULL;
-DEFINE FIELD description ON tasks TYPE string;
-DEFINE FIELD status ON tasks TYPE string; -- open | claimed | in_progress | done | failed
-DEFINE FIELD claimed_by ON tasks TYPE option<string>;
-DEFINE FIELD result ON tasks TYPE option<string>;
-DEFINE FIELD created_at ON tasks TYPE datetime;
-DEFINE FIELD updated_at ON tasks TYPE datetime;
+## Implemented components
+
+### Control plane (`control-plane/`)
+
+| Module | Responsibility |
+|--------|---------------|
+| `store.rs` | SurrealDB: events, tasks, knowledge, schema init |
+| `tasks.rs` | `Task` struct, `TaskStatus` enum, atomic `claim_task` |
+| `conflicts.rs` | File-level overlap detection between concurrent agents |
+| `broadcast.rs` | tokio broadcast channel for WebSocket fan-out (`WsEvent` enum) |
+| `dashboard.rs` | Axum HTTP + WebSocket: `/ws`, `/api/tasks`, `/api/events`, `/api/knowledge/search`, `/api/conversation` |
+| `nats.rs` | Subscribe to `agent.*.pipeline` → store + broadcast over WebSocket |
+| `k8s.rs` | Provision airgapped K8s namespaces: ServiceAccount, Role/RoleBinding, NetworkPolicy |
+| `pr.rs` | `gh pr create` via `tokio::process::Command` |
+| `main.rs` | `swarm` (parallel workers), `serve` (dashboard API), `tasks`, `knowledge`, `query` sub-commands |
+
+### Agent image (`agent-image/`)
+
+Full autonomous loop in `agent-runner.sh`:
+
+```
+clone repo
+  └─ query knowledge layer (pre-context)
+      └─ docker build
+          └─ for i in 1..MAX_RETRIES:
+              ├─ helm upgrade --install --wait
+              ├─ helm test --logs
+              ├─ if passed → break
+              └─ claude fix (--print, --max-turns 20)
+                  └─ docker rebuild
+      └─ git commit + push
+      └─ gh pr create
+      └─ PATCH /api/tasks/:id  (reports PR URL to control plane)
 ```
 
-## Agent lifecycle per task
+Each conversation turn is streamed to:
+- `POST /api/conversation` (control plane → WebSocket dashboard)
+- `NATS agent.{id}.conversation` (embedder picks up for vectorisation)
 
-1. LIVE query fires — new task available
-2. Agent queries knowledge layer: "what's been tried for this?"
-3. Agent claims task (UPDATE tasks SET status='claimed', claimed_by='agent-2')
-4. Agent publishes `task.claimed` event to NATS
-5. Agent runs full pipeline
-6. Agent commits to branch, pushes
-7. Control plane detects push, creates PR
-8. Agent publishes `task.done` or `task.failed`
-9. Conversation + results chunked and embedded into SurrealDB knowledge layer (background job)
+### Embedder (`embedder/`)
 
-## Knowledge layer
+Python async service:
+- Subscribes to `agent.*.conversation` on NATS
+- Chunks content (512 chars, 64 overlap)
+- Embeds via Ollama `nomic-embed-text` with OpenAI `text-embedding-3-small` fallback
+- Writes to SurrealDB `knowledge` table with optional `embedding` field
 
-Conversation chunks and task results stored as vector embeddings in SurrealDB. Agents query semantically before starting work: "has anyone implemented feature X or hit this error before?"
+### Dashboard (`dashboard/`)
 
-Embedder service runs as a separate container, agents push chunks to a NATS subject, embedder batches and writes to SurrealDB.
+React + Vite, served via nginx. WebSocket to `/ws` for live events:
+- Per-agent conversation log panel (chat-bubble view)
+- Agent cards: current status, iteration, current step
+- Task queue table with live status updates
+- PR links when agents complete
+- WS reconnect with exponential backoff
 
-## Conflict avoidance
+### Helm charts (`helm/`)
 
-- Task claiming is atomic (SurrealDB transaction)
-- Agents publish what files/modules they're touching
-- Control plane detects overlapping file paths across active agents and warns
+- `helm/clutter-app/` — generic app chart for target repos (Deployment, Service, test Job hook)
+- `helm/clutter/` — system chart deploying full Clutter stack:
+  - control-plane, SurrealDB (StatefulSet), NATS (subchart), embedder, dashboard
+  - Ingress with WebSocket upgrade annotations
+  - `values/clutter-orbstack.yaml` — ephemeral in-memory SurrealDB, ollama on host
+  - `values/clutter-production.yaml` — RocksDB PVC, 2 replicas, EKS gp3
 
-## Dashboard
+## K8s isolation model
 
-- Live view of all agents and their current step
-- Task queue: open, in progress, done, failed
-- PRs created by agents with status
-- Approval queue for blocked agents
-- Start new task button
-- Kill/restart agent button
+```
+┌─────────────────────────────────────────────┐
+│  clutter-system namespace                    │
+│  control-plane  NATS  SurrealDB  embedder    │
+└──────────────────┬──────────────────────────┘
+                   │ provisions
+      ┌────────────┴──────────────┐
+      │                           │
+┌─────▼─────────┐        ┌────────▼──────────┐
+│  clutter-agent-1        │  clutter-agent-2  │
+│  NetworkPolicy:         │  NetworkPolicy:   │
+│  deny all except        │  deny all except  │
+│  kube-dns + HTTPS +     │  kube-dns + HTTPS │
+│  clutter-system         │  + clutter-system │
+└─────────────────┘       └───────────────────┘
+```
 
-## Notifications
+Each agent namespace has a dedicated ServiceAccount + Role limited to pods, deployments, services, configmaps, jobs, persistentvolumeclaims.
 
-Control plane publishes to notification service when:
-- Agent blocks (waiting_for_input)
-- Task fails
-- PR is created and ready for review
+## Running locally
+
+```bash
+# Start backing services
+docker compose up -d     # NATS + SurrealDB
+
+# Start control plane (with NATS subscriber + WebSocket)
+cd control-plane
+cargo run -- serve --nats-url nats://localhost:4222
+
+# Start embedder
+cd embedder
+pip install -r requirements.txt
+python embedder.py
+
+# Start dashboard
+cd dashboard
+npm install && npm run dev
+
+# Add tasks
+cargo run -- tasks add "fix failing tests"
+cargo run -- tasks add "add pagination to the API"
+
+# Launch swarm (3 parallel agents)
+cargo run -- swarm \
+  --repo https://github.com/markkovari/ngrx-todo \
+  --agents 3 \
+  --nats-url nats://localhost:4222
+```
+
+## Deploy on OrbStack K8s
+
+```bash
+# Build images
+docker build -t clutter-control-plane ./control-plane
+docker build -t clutter-dashboard     ./dashboard
+docker build -t clutter-embedder      ./embedder
+
+# Deploy
+helm upgrade --install clutter ./helm/clutter \
+  -f helm/values/clutter-orbstack.yaml \
+  --set surrealdb.password=dev
+
+# Access
+kubectl port-forward svc/clutter-control-plane 3001:80 &
+kubectl port-forward svc/clutter-dashboard     8080:80 &
+open http://localhost:8080
+```
 
 ## Definition of done
 
-- 3+ agents running in parallel without port or git collisions
-- Agents don't duplicate work already in knowledge layer
-- Dashboard shows live status of all agents
-- PRs created automatically after agent completes work
-- Operator can start new tasks and approve blocked agents from dashboard
+- [x] 3+ agents running in parallel without port or git collisions
+- [x] Agents don't duplicate work already in knowledge layer
+- [x] Dashboard shows live conversation logs per agent over WebSocket
+- [x] PRs created automatically after agent completes work
+- [x] Operator can add new tasks from dashboard
+- [x] Embedder stores conversation vectors for cross-agent knowledge sharing
+- [x] System deployable on OrbStack K8s via single Helm command
