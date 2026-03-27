@@ -1,8 +1,6 @@
 use anyhow::{Context, Result};
-use k8s_openapi::api::core::v1::{Namespace, ServiceAccount};
-use k8s_openapi::api::networking::v1::{
-    NetworkPolicy, NetworkPolicySpec,
-};
+use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret, ServiceAccount};
+use k8s_openapi::api::networking::v1::NetworkPolicy;
 use k8s_openapi::api::rbac::v1::{Role, RoleBinding, RoleRef, Subject};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::{
@@ -235,6 +233,74 @@ pub async fn pod_logs(ns: &KubeNamespace, label_selector: &str) -> Result<String
         .context("Failed to run kubectl logs")?;
 
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Create (or replace) the ConfigMap and Secret used by agent pods and the
+/// app Helm chart in a given namespace.
+///
+/// - `config` — non-sensitive key/value pairs (e.g. AGENT_ID, TASK_ID,
+///              CONTROL_PLANE_URL, NATS_URL, GIT_BRANCH)
+/// - `secrets` — sensitive key/value pairs (e.g. ANTHROPIC_API_KEY, GIT_TOKEN)
+///
+/// The app Helm chart references these via `envFrom` so agent pods receive
+/// all values without listing them individually in the pod spec.
+pub async fn provision_agent_config(
+    ns: &KubeNamespace,
+    config: BTreeMap<String, String>,
+    secrets: BTreeMap<String, String>,
+) -> Result<()> {
+    // ConfigMap — non-sensitive
+    let cm_api: Api<ConfigMap> = Api::namespaced(ns.client.clone(), &ns.name);
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: Some("clutter-agent-config".into()),
+            namespace: Some(ns.name.clone()),
+            labels: Some(BTreeMap::from([
+                ("clutter/managed".into(), "true".into()),
+            ])),
+            ..Default::default()
+        },
+        data: Some(config),
+        ..Default::default()
+    };
+    // Use server-side apply via create-or-replace
+    match cm_api.create(&PostParams::default(), &cm).await {
+        Ok(_) => info!(ns = %ns.name, "ConfigMap clutter-agent-config created"),
+        Err(kube::Error::Api(e)) if e.code == 409 => {
+            // Replace existing
+            cm_api.replace("clutter-agent-config", &PostParams::default(), &cm).await
+                .context("Failed to replace ConfigMap")?;
+            info!(ns = %ns.name, "ConfigMap clutter-agent-config updated");
+        }
+        Err(e) => return Err(e).context("Failed to create ConfigMap"),
+    }
+
+    // Secret — sensitive
+    let secret_api: Api<Secret> = Api::namespaced(ns.client.clone(), &ns.name);
+    let string_data: BTreeMap<String, String> = secrets;
+    let secret = Secret {
+        metadata: ObjectMeta {
+            name: Some("clutter-agent-secrets".into()),
+            namespace: Some(ns.name.clone()),
+            labels: Some(BTreeMap::from([
+                ("clutter/managed".into(), "true".into()),
+            ])),
+            ..Default::default()
+        },
+        string_data: Some(string_data),
+        ..Default::default()
+    };
+    match secret_api.create(&PostParams::default(), &secret).await {
+        Ok(_) => info!(ns = %ns.name, "Secret clutter-agent-secrets created"),
+        Err(kube::Error::Api(e)) if e.code == 409 => {
+            secret_api.replace("clutter-agent-secrets", &PostParams::default(), &secret).await
+                .context("Failed to replace Secret")?;
+            info!(ns = %ns.name, "Secret clutter-agent-secrets updated");
+        }
+        Err(e) => return Err(e).context("Failed to create Secret"),
+    }
+
+    Ok(())
 }
 
 pub fn namespace_name(agent_id: &str) -> String {

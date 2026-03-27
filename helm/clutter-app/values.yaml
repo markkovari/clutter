@@ -8,7 +8,11 @@ app:
     pullPolicy: IfNotPresent
   replicas: 1
   port: 8080
-  env: {}                # key: value env vars injected into container
+  env: {}                # inline static env vars (chart-level overrides)
+  # ConfigMap and Secret created by the control plane for this agent session.
+  # All keys in the ConfigMap/Secret are injected as env vars via envFrom.
+  configMapRef: "clutter-agent-config"    # non-sensitive: AGENT_ID, TASK_ID, etc.
+  secretRef: "clutter-agent-secrets"      # sensitive: ANTHROPIC_API_KEY, GIT_TOKEN
 
 # Test job — runs after deploy, exit 0 = pass
 test:

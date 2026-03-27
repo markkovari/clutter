@@ -12,6 +12,19 @@ spec:
     - name: test
       image: "{{ if .Values.test.image.repository }}{{ .Values.test.image.repository }}:{{ .Values.test.image.tag }}{{ else }}{{ .Values.app.image.repository }}:{{ .Values.app.image.tag }}{{ end }}"
       command: {{ .Values.test.command | toJson }}
+      # Inject agent config + secrets via envFrom so the test pod has the
+      # same environment as the app pod (e.g. DATABASE_URL, API keys)
+      {{- if .Values.app.configMapRef }}
+      envFrom:
+        - configMapRef:
+            name: {{ .Values.app.configMapRef }}
+            optional: true
+        {{- if .Values.app.secretRef }}
+        - secretRef:
+            name: {{ .Values.app.secretRef }}
+            optional: true
+        {{- end }}
+      {{- end }}
       env:
         {{- range $k, $v := .Values.app.env }}
         - name: {{ $k }}

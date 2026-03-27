@@ -21,7 +21,20 @@ spec:
           imagePullPolicy: {{ .Values.app.image.pullPolicy }}
           ports:
             - containerPort: {{ .Values.app.port }}
+          # Non-sensitive agent config from ConfigMap (created by control plane)
+          {{- if .Values.app.configMapRef }}
+          envFrom:
+            - configMapRef:
+                name: {{ .Values.app.configMapRef }}
+                optional: true
+            {{- if .Values.app.secretRef }}
+            - secretRef:
+                name: {{ .Values.app.secretRef }}
+                optional: true
+            {{- end }}
+          {{- end }}
           env:
+            # Inline env for chart-level values that are always static
             {{- range $k, $v := .Values.app.env }}
             - name: {{ $k }}
               value: {{ $v | quote }}
