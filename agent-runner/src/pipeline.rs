@@ -227,13 +227,28 @@ async fn run_pipeline(
         .context("Failed to run claude")?;
 
     let response = String::from_utf8_lossy(&claude_output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&claude_output.stderr);
+    let stderr = String::from_utf8_lossy(&claude_output.stderr).to_string();
 
-    if !claude_output.status.success() && response.is_empty() {
-        state.add_step("claude.implement", "failed", Some(stderr.to_string()), None);
+    // Detect auth failures — Claude exits 0 but prints "Not logged in" to stderr
+    if stderr.contains("Not logged in") || stderr.contains("configuration file not found") {
+        state.add_step("claude.implement", "failed", Some(stderr.clone()), None);
         nats.publish_event("claude.implement", "failed", Some(&stderr))
             .await;
-        bail!("Claude failed: {stderr}");
+        bail!("Claude auth failed — ensure .claude.json is mounted: {stderr}");
+    }
+
+    if !claude_output.status.success() || response.trim().is_empty() {
+        let err = if response.trim().is_empty() && stderr.is_empty() {
+            "Claude returned empty output".to_string()
+        } else if !claude_output.status.success() {
+            format!("Claude exited with error: {stderr}")
+        } else {
+            stderr.clone()
+        };
+        state.add_step("claude.implement", "failed", Some(err.clone()), None);
+        nats.publish_event("claude.implement", "failed", Some(&err))
+            .await;
+        bail!("Claude failed: {err}");
     }
 
     nats.publish_conversation("assistant", &response).await;

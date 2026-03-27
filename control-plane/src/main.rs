@@ -1270,7 +1270,14 @@ async fn poll_loop_swarm(
             );
             let code = match stream.next().await {
                 Some(Ok(body)) => body.status_code,
-                _ => 0,
+                _ => {
+                    // Stream missed the exit event (race condition with fast containers).
+                    // Fall back to inspecting the container for its actual exit code.
+                    match docker.inspect_container(&cid, None).await {
+                        Ok(info) => info.state.and_then(|s| s.exit_code).unwrap_or(1), // default to failure if unknown
+                        Err(_) => 1,
+                    }
+                }
             };
             anyhow::Ok(code)
         }
@@ -1316,7 +1323,12 @@ async fn poll_loop_swarm(
                              agent likely crashed before starting the pipeline"
                         );
                     }
-                    Err(e) => warn!(agent = %agent_id, "Final state read error: {e}"),
+                    Err(e) => {
+                        warn!(agent = %agent_id, "Final state read error: {e}");
+                        anyhow::bail!(
+                            "Container exited (code {exit_code}) but state.json was unreadable: {e}"
+                        );
+                    }
                 }
 
                 if exit_code != 0 {

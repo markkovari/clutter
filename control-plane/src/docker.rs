@@ -167,6 +167,8 @@ impl AgentContainer {
             }
         }
 
+        tracing::debug!(binds = ?binds, "Container bind mounts");
+
         let config = Config {
             image: Some(image.to_string()),
             env: Some(env),
