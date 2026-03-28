@@ -11,37 +11,36 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  rust:
-    name: Rust (${{ matrix.check }})
+  rust-fmt:
+    name: Rustfmt
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        check: [build, clippy, fmt, test]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Build
-        if: matrix.check == 'build'
         run: cargo build --workspace
 
       - name: Clippy
-        if: matrix.check == 'clippy'
         run: cargo clippy --workspace --all-targets -- -D warnings -A dead_code -A unused-variables -A clippy::too_many_arguments -A clippy::needless_borrows_for_generic_args -A clippy::collapsible_if -A clippy::print_literal
 
-      - name: Rustfmt
-        if: matrix.check == 'fmt'
-        run: cargo fmt --all -- --check
-
       - name: Tests
-        if: matrix.check == 'test'
         run: cargo test --workspace
 
   dashboard:
@@ -66,7 +65,7 @@ jobs:
     name: Docker (${{ matrix.image.name }})
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [rust, dashboard]
+    needs: [rust, rust-fmt, dashboard]
     strategy:
       fail-fast: false
       matrix:
