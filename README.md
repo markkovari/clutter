@@ -25,7 +25,7 @@ Multi-agent orchestration system that parallelizes code changes across monorepos
               │          │          │
         ┌─────┴───┐ ┌───┴─────┐ ┌─┴──────────┐
         │SurrealDB│ │Embedder │ │ Knowledge  │
-        │         │ │(Python) │ │ (vectors)  │
+        │         │ │ (Rust)  │ │ (vectors)  │
         └─────────┘ └─────────┘ └────────────┘
 ```
 
@@ -33,7 +33,7 @@ The **control plane** is a Rust binary (Axum) that manages the full agent lifecy
 
 **Agents** are ephemeral containers that each clone the target repo, execute pipeline steps, and publish structured events to NATS. They operate independently with no direct inter-agent communication -- all coordination flows through the control plane.
 
-The **embedder** service converts agent conversation chunks and task results into vector embeddings stored in SurrealDB, enabling semantic search across agent history (the knowledge layer).
+The **embedder** service converts agent conversation chunks and task results into vector embeddings stored in SurrealDB, enabling semantic search across agent history (the knowledge layer). It subscribes to NATS events and calls an external embedding API to generate vectors.
 
 ## Components
 
@@ -45,7 +45,7 @@ The **embedder** service converts agent conversation chunks and task results int
 | Dashboard | React, Vite, Tailwind, shadcn/ui | `apps/dashboard/` | Real-time monitoring UI |
 | Shared Types | TypeScript | `packages/types/` | Type definitions shared across frontend packages |
 | Shared UI | React, shadcn/ui | `packages/ui/` | Reusable UI component library |
-| Embedder | Python | `embedder/` | Text-to-vector embedding service |
+| Embedder | Rust | `embedder/` | Text-to-vector embedding service |
 | Helm Charts | Helm | `helm/` | Kubernetes deployment manifests |
 
 ## Tech Stack
@@ -121,7 +121,7 @@ clutter/
 ├── packages/
 │   ├── types/           # Shared TypeScript types
 │   └── ui/              # Shared shadcn/ui components
-├── embedder/            # Python vector embedding service
+├── embedder/            # Rust vector embedding service
 ├── helm/                # Kubernetes Helm charts
 ├── features/            # Gherkin feature specs
 └── docs/                # Architecture docs, ADRs, glossary
