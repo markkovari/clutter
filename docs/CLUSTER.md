@@ -110,12 +110,27 @@ Host machine
 - The control-plane process must have access to all credential paths
 - Docker socket (`/var/run/docker.sock`) is mounted so agents can build images
 
-### K8s backend specifics
+### K8s backend specifics (multi-node ready)
 
-- The control-plane creates a K8s Secret with `ANTHROPIC_API_KEY` and `GIT_TOKEN`
-- A ConfigMap holds non-sensitive config (`AGENT_ID`, `TASK_ID`, `REPO_URL`, etc.)
-- Agent pods reference these via `envFrom` in the Helm chart
-- SSH keys and Claude auth are mounted as host-path volumes from the control-plane node
+Credentials are packaged into K8s Secrets on each job creation — no `hostPath` mounts. This means agents can be scheduled on **any node** in the cluster.
+
+```
+Host machine (control-plane)
+  ~/.ssh/*              → read once → K8s Secret "creds-ssh-{job}"
+  ~/.ssh/config         → rewrite  → K8s Secret (macOS directives stripped)
+  macOS Keychain        → extract  → K8s Secret "creds-claude-{job}" (.credentials.json)
+  ~/.claude.json        → read     → K8s Secret (claude.json)
+  ~/.kube/config        → read     → K8s Secret (kube-config)
+
+  K8s Secrets → init container → copies to writable emptyDir volumes
+  Agent pod mounts emptyDirs at /home/agent/.ssh and /home/agent/.claude
+```
+
+- Init container (`busybox`) copies Secret contents into writable emptyDir volumes
+- SSH keys get `chmod 600` via init container
+- Claude gets writable `.claude/` (needed for backups/session state)
+- Secrets are labeled `clutter/job-name` and cleaned up when the Job is deleted
+- `ANTHROPIC_API_KEY`, `GH_TOKEN` passed as env vars (extracted at job creation time)
 - Per-agent namespaces have NetworkPolicies:
   - **Ingress**: only intra-namespace
   - **Egress**: kube-dns + clutter-system namespace + internet (HTTPS), private IPs blocked

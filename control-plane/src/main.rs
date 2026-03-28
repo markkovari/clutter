@@ -1003,6 +1003,18 @@ async fn agent_worker(
                 env_extra.push(format!("ANTHROPIC_API_KEY={key}"));
             }
         }
+        // Extract GH_TOKEN for all backends (Docker, K8s, native)
+        if !env_extra.iter().any(|e| e.starts_with("GH_TOKEN=")) {
+            if let Ok(output) = std::process::Command::new("gh")
+                .args(["auth", "token"])
+                .output()
+            {
+                let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !token.is_empty() && output.status.success() {
+                    env_extra.push(format!("GH_TOKEN={token}"));
+                }
+            }
+        }
         if !control_plane_url.is_empty() {
             env_extra.push(format!("CONTROL_PLANE_URL={docker_cp_url}"));
         }
