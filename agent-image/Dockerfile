@@ -13,10 +13,12 @@ COPY Cargo.toml Cargo.lock ./
 COPY agent-runner/ agent-runner/
 COPY control-plane/Cargo.toml control-plane/Cargo.toml
 COPY embedder/Cargo.toml embedder/Cargo.toml
-RUN mkdir -p control-plane/src embedder/src \
+COPY mcp-server/Cargo.toml mcp-server/Cargo.toml
+RUN mkdir -p control-plane/src embedder/src mcp-server/src \
     && echo 'fn main() {}' > control-plane/src/main.rs \
     && echo '' > control-plane/src/lib.rs \
-    && echo 'fn main() {}' > embedder/src/main.rs
+    && echo 'fn main() {}' > embedder/src/main.rs \
+    && echo 'fn main() {}' > mcp-server/src/main.rs
 
 RUN cargo build --release -p clutter-agent-runner
 

@@ -4,4 +4,5 @@ members = [
     "control-plane",
     "agent-runner",
     "embedder",
+    "mcp-server",
 ]

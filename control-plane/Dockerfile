@@ -13,13 +13,15 @@ COPY Cargo.toml Cargo.lock ./
 COPY control-plane/Cargo.toml control-plane/Cargo.toml
 COPY agent-runner/Cargo.toml agent-runner/Cargo.toml
 COPY embedder/Cargo.toml embedder/Cargo.toml
+COPY mcp-server/Cargo.toml mcp-server/Cargo.toml
 
 # Create stubs so the workspace resolves and dependencies can be cached
-RUN mkdir -p control-plane/src agent-runner/src embedder/src \
+RUN mkdir -p control-plane/src agent-runner/src embedder/src mcp-server/src \
     && echo 'fn main() {}' > control-plane/src/main.rs \
     && echo '' > control-plane/src/lib.rs \
     && echo 'fn main() {}' > agent-runner/src/main.rs \
     && echo 'fn main() {}' > embedder/src/main.rs \
+    && echo 'fn main() {}' > mcp-server/src/main.rs \
     && cargo build --release --bin clutter-control-plane 2>/dev/null || true \
     && rm -rf control-plane/src agent-runner/src embedder/src
 
