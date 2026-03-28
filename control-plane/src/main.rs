@@ -219,6 +219,10 @@ enum Commands {
         /// Minutes before a claimed/in_progress task is considered stuck and requeued (0 = disabled)
         #[arg(long, default_value = "60", env = "TASK_TIMEOUT_MINS")]
         task_timeout_mins: u64,
+
+        /// Unique instance ID for multi-instance deployments (defaults to hostname)
+        #[arg(long, env = "INSTANCE_ID")]
+        instance_id: Option<String>,
     },
 
     /// Phase 3: Query the knowledge layer
@@ -575,7 +579,23 @@ async fn main() -> Result<()> {
             max_cpu_pct,
             backend,
             task_timeout_mins,
+            instance_id,
         } => {
+            // Resolve instance ID (defaults to hostname)
+            let instance_id = instance_id.unwrap_or_else(|| {
+                std::process::Command::new("hostname")
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_else(|| "default".into())
+            });
+            info!(instance_id = %instance_id, "Instance starting");
+
+            // Clean up orphaned agent containers from previous runs
+            if backend == "docker" {
+                cleanup_orphaned_containers(&instance_id).await;
+            }
+
             let store =
                 Arc::new(EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?);
             let broadcaster = new_broadcaster();
@@ -722,6 +742,7 @@ async fn main() -> Result<()> {
                     control_plane_url: format!("http://127.0.0.1:{port}"),
                     max_cpu_pct,
                     poll_interval: Duration::from_secs(10),
+                    instance_id: instance_id.clone(),
                 };
 
                 let pool = scaler::AgentPool::new(
@@ -1328,6 +1349,46 @@ async fn agent_worker(
 ///    step updates to WebSocket clients.
 /// 3. The moment the wait task fires we do one final state read and return.
 ///
+/// Clean up orphaned Docker containers from a previous run of this instance.
+async fn cleanup_orphaned_containers(instance_id: &str) {
+    let prefix = format!("clutter-{instance_id}-");
+    info!(prefix = %prefix, "Cleaning up orphaned containers");
+
+    if let Ok(docker) = bollard::Docker::connect_with_local_defaults() {
+        use bollard::container::ListContainersOptions;
+        use std::collections::HashMap;
+
+        let opts = ListContainersOptions::<String> {
+            all: true,
+            filters: HashMap::from([("name".into(), vec![prefix.clone()])]),
+            ..Default::default()
+        };
+
+        if let Ok(containers) = docker.list_containers(Some(opts)).await {
+            for c in containers {
+                if let Some(id) = c.id {
+                    let name = c
+                        .names
+                        .as_ref()
+                        .and_then(|n| n.first())
+                        .map(|n| n.trim_start_matches('/'))
+                        .unwrap_or("unknown");
+                    info!(name = %name, "Removing orphaned container");
+                    let _ = docker
+                        .remove_container(
+                            &id,
+                            Some(bollard::container::RemoveContainerOptions {
+                                force: true,
+                                ..Default::default()
+                            }),
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+}
+
 /// Net result: no `sleep` busy-poll — the loop only wakes when there's
 /// something to do.
 pub(crate) async fn poll_loop_swarm(

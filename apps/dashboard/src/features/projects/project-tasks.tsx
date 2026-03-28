@@ -26,6 +26,7 @@ export function ProjectTasks({ projectId, selectedTaskId, onOpenTask }: ProjectT
   const addTask = useAddProjectTask(projectId);
   const { collapsed, toggle } = useCollapsibleGroups();
   const [newTaskDesc, setNewTaskDesc] = useState("");
+  const [maxTurns, setMaxTurns] = useState("30");
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -52,6 +53,15 @@ export function ProjectTasks({ projectId, selectedTaskId, onOpenTask }: ProjectT
           onChange={(e) => setNewTaskDesc(e.target.value)}
           placeholder="Add a task..."
           className="flex-1"
+        />
+        <Input
+          value={maxTurns}
+          onChange={(e) => setMaxTurns(e.target.value)}
+          placeholder="Turns"
+          className="w-20"
+          type="number"
+          min="0"
+          title="Max Claude turns (0 = default 30)"
         />
         <Button type="submit" disabled={!newTaskDesc.trim() || addTask.isPending}>
           <Plus className="w-4 h-4 mr-1" />

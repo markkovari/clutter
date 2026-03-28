@@ -31,6 +31,7 @@ pub struct ScalerConfig {
     pub control_plane_url: String,
     pub max_cpu_pct: u64,
     pub poll_interval: Duration,
+    pub instance_id: String,
 }
 
 /// Tracks a running agent worker.
@@ -78,7 +79,7 @@ impl AgentPool {
     /// Spawn a new agent worker. Returns the agent ID.
     pub async fn spawn_agent(self: &Arc<Self>) -> String {
         let mut next = self.next_id.lock().await;
-        let agent_id = format!("agent-{}", *next);
+        let agent_id = format!("{}-agent-{}", self.config.instance_id, *next);
         *next += 1;
         drop(next);
 
@@ -328,6 +329,10 @@ async fn scalable_agent_worker(
         if !config.control_plane_url.is_empty() {
             env_extra.push(format!("CONTROL_PLANE_URL={docker_cp_url}"));
         }
+        // Pass per-task max_turns (0 = agent-runner uses its default of 30)
+        if task.max_turns > 0 {
+            env_extra.push(format!("MAX_TURNS={}", task.max_turns));
+        }
         if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
             if !key.is_empty() {
                 env_extra.push(format!("ANTHROPIC_API_KEY={key}"));
@@ -383,11 +388,12 @@ async fn scalable_agent_worker(
             .await
             {
                 Ok(container) => {
-                    let exit_code = container.wait_for_exit().await.unwrap_or(1);
-                    let result = if exit_code == 0 {
+                    // Turns are the fuel — enforced by agent-runner's --max-turns
+                    let code = container.wait_for_exit().await.unwrap_or(1);
+                    let result = if code == 0 {
                         Ok(())
                     } else {
-                        Err(anyhow::anyhow!("Container exited with code {exit_code}"))
+                        Err(anyhow::anyhow!("Container exited with code {code}"))
                     };
                     let _ = container.cleanup().await;
                     result
