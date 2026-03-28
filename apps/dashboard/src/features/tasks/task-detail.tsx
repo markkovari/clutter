@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { X, RotateCcw, Pencil, Trash2, MessageSquare, Activity, Terminal } from "lucide-react";
+import { X, RotateCcw, Pencil, Trash2, MessageSquare, Activity, Terminal, Loader2 } from "lucide-react";
 import { Button, Input, StatusBadge, cn } from "@clutter/ui";
 import { api } from "@/api/client";
 import type { Task, PipelineEvent, ConversationTurn } from "@clutter/types";
@@ -44,6 +44,7 @@ export function TaskDetail({
     setEditRepo(task.repo_url ?? "");
   }, [task.description, task.repo_url]);
 
+  const isStreaming = task.status === "claimed" || task.status === "in_progress";
   const canEdit = task.status === "open" || task.status === "failed" || task.status === "done";
   const canRequeue = task.status === "failed" || task.status === "done";
   const canDelete = task.status !== "in_progress" && task.status !== "claimed";
@@ -198,28 +199,44 @@ export function TaskDetail({
 
       {/* Tab content */}
       <div className="flex-1 overflow-y-auto p-4">
-        {activeTab === "logs" &&
-          (logs.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No system logs yet.</p>
-          ) : (
-            <div className="bg-[#010409] border rounded-lg p-3 text-xs font-mono space-y-px">
-              {logs.map((line, i) => (
-                <div
-                  key={i}
-                  className={cn(
-                    "whitespace-pre-wrap break-all",
-                    line.includes("FATAL") || line.includes("ERROR")
-                      ? "text-destructive"
-                      : line.includes("WARN")
-                        ? "text-warning"
-                        : "text-primary",
-                  )}
-                >
-                  {line}
-                </div>
-              ))}
-            </div>
-          ))}
+        {activeTab === "logs" && (
+          <>
+            {isStreaming && (
+              <div className="flex items-center gap-2 mb-3 text-xs text-primary">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>Streaming agent logs</span>
+              </div>
+            )}
+            {logs.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                {isStreaming ? "Waiting for log output..." : "No system logs yet."}
+              </p>
+            ) : (
+              <div className="bg-[#010409] border rounded-lg p-3 text-xs font-mono space-y-px">
+                {logs.map((line, i) => (
+                  <div
+                    key={i}
+                    className={cn(
+                      "whitespace-pre-wrap break-all",
+                      (line.includes("FATAL") || line.includes("ERROR"))
+                        ? "text-destructive"
+                        : line.includes("WARN")
+                          ? "text-warning"
+                          : line.includes("Step:")
+                            ? "text-success"
+                            : "text-primary",
+                    )}
+                  >
+                    {line}
+                  </div>
+                ))}
+                {isStreaming && (
+                  <div className="text-muted-foreground animate-pulse">▌</div>
+                )}
+              </div>
+            )}
+          </>
+        )}
 
         {activeTab === "events" &&
           (events.length === 0 ? (
@@ -239,29 +256,47 @@ export function TaskDetail({
             </div>
           ))}
 
-        {activeTab === "conversation" &&
-          (convTurns.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No conversation turns yet.</p>
-          ) : (
-            <div className="space-y-3">
-              {convTurns.map((turn, i) => (
-                <div key={i} className={cn("flex flex-col", turn.role === "user" ? "items-end" : "items-start")}>
-                  <span className="text-xs text-muted-foreground mb-0.5">
-                    {turn.role} · {new Date(turn.timestamp).toLocaleTimeString()}
-                  </span>
-                  <div
-                    className={cn(
-                      "border rounded-lg px-3 py-2 max-w-[95%] text-sm whitespace-pre-wrap break-words leading-relaxed",
-                      turn.role === "user" ? "bg-blue-950/40" : turn.role === "assistant" ? "bg-accent" : "bg-muted",
-                    )}
-                  >
-                    {turn.content}
+        {activeTab === "conversation" && (
+          <>
+            {isStreaming && (
+              <div className="flex items-center gap-2 mb-3 text-xs text-primary">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>Agent is working — conversation streams in real-time</span>
+              </div>
+            )}
+            {convTurns.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                {isStreaming ? "Waiting for first message..." : "No conversation turns yet."}
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {convTurns.map((turn, i) => (
+                  <div key={i} className={cn("flex flex-col", turn.role === "user" ? "items-end" : "items-start")}>
+                    <span className="text-xs text-muted-foreground mb-0.5">
+                      {turn.role} · {new Date(turn.timestamp).toLocaleTimeString()}
+                    </span>
+                    <div
+                      className={cn(
+                        "border rounded-lg px-3 py-2 max-w-[95%] text-sm whitespace-pre-wrap break-words leading-relaxed",
+                        turn.role === "user" ? "bg-blue-950/40" : turn.role === "assistant" ? "bg-accent" : "bg-muted",
+                      )}
+                    >
+                      {turn.content}
+                    </div>
                   </div>
-                </div>
-              ))}
-              <div ref={convEndRef} />
-            </div>
-          ))}
+                ))}
+                {isStreaming && (
+                  <div className="flex items-start">
+                    <div className="border rounded-lg px-3 py-2 bg-accent text-sm">
+                      <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />
+                    </div>
+                  </div>
+                )}
+                <div ref={convEndRef} />
+              </div>
+            )}
+          </>
+        )}
       </div>
     </div>
   );

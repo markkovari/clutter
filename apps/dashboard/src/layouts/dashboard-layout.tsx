@@ -119,6 +119,7 @@ export function DashboardLayout() {
               agents={realtime.agents}
               agentStatuses={realtime.agentStatuses}
               convByAgent={realtime.convByAgent}
+              pipelineByAgent={realtime.pipelineByAgent}
               selectedAgent={selectedAgent}
               showConversation={!selectedTask}
               isMobile={isMobile}
@@ -152,6 +153,7 @@ export function DashboardLayout() {
                 agents={realtime.agents}
                 agentStatuses={realtime.agentStatuses}
                 convByAgent={realtime.convByAgent}
+                pipelineByAgent={realtime.pipelineByAgent}
                 selectedAgent={selectedAgent}
                 showConversation={!selectedTask}
                 isMobile={isMobile}

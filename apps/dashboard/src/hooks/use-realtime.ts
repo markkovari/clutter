@@ -24,6 +24,7 @@ export function useRealtime(callbacks?: RealtimeCallbacks) {
   const [convByAgent, setConvByAgent] = useState<Map<string, ConversationTurn[]>>(new Map());
   const [logsByTask, setLogsByTask] = useState<Map<string, string[]>>(new Map());
   const [agentStatuses, setAgentStatuses] = useState<Map<string, AgentStatusEvent>>(new Map());
+  const [pipelineByAgent, setPipelineByAgent] = useState<Map<string, PipelineEvent[]>>(new Map());
   const [resourceMetrics, setResourceMetrics] = useState<ResourceMetricsEvent | null>(null);
 
   const callbacksRef = useRef(callbacks);
@@ -66,6 +67,20 @@ export function useRealtime(callbacks?: RealtimeCallbacks) {
           if (event.status === "failed") {
             qc.invalidateQueries({ queryKey: ["failures"] });
           }
+          setPipelineByAgent((prev) => {
+            const next = new Map(prev);
+            const existing = next.get(event.agent_id) ?? [];
+            // Replace if same stage, otherwise append
+            const idx = existing.findIndex((e) => e.stage === event.stage);
+            if (idx >= 0) {
+              const updated = [...existing];
+              updated[idx] = event;
+              next.set(event.agent_id, updated);
+            } else {
+              next.set(event.agent_id, [...existing, event]);
+            }
+            return next;
+          });
           callbacksRef.current?.onPipelineEvent?.(event);
           break;
         }
@@ -120,6 +135,7 @@ export function useRealtime(callbacks?: RealtimeCallbacks) {
     convByAgent,
     logsByTask,
     agentStatuses,
+    pipelineByAgent,
     resourceMetrics,
     agents,
     clearAgentConversation,

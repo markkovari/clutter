@@ -1,17 +1,27 @@
 import { Skull } from "lucide-react";
 import { Button, Card, CardContent, StatusBadge, cn } from "@clutter/ui";
-import type { AgentStatusEvent } from "@clutter/types";
+import type { AgentStatusEvent, PipelineEvent } from "@clutter/types";
+import { PipelineProgress } from "./pipeline-progress";
 
 interface AgentCardProps {
   agentId: string;
   status: AgentStatusEvent | undefined;
   turnCount: number;
+  pipelineEvents: PipelineEvent[];
   selected: boolean;
   onSelect: () => void;
   onKill: () => void;
 }
 
-export function AgentCard({ agentId, status, turnCount, selected, onSelect, onKill }: AgentCardProps) {
+export function AgentCard({
+  agentId,
+  status,
+  turnCount,
+  pipelineEvents,
+  selected,
+  onSelect,
+  onKill,
+}: AgentCardProps) {
   const isActive = ["running", "in_progress", "claimed"].includes(status?.status ?? "");
 
   return (
@@ -43,6 +53,7 @@ export function AgentCard({ agentId, status, turnCount, selected, onSelect, onKi
         {status?.current_step && (
           <p className="text-xs text-muted-foreground mt-1 truncate">{status.current_step}</p>
         )}
+        <PipelineProgress events={pipelineEvents} />
         <p className="text-xs text-muted-foreground mt-1">
           {turnCount} turn{turnCount !== 1 ? "s" : ""}
           {status?.iteration ? ` · iteration ${status.iteration}` : ""}
