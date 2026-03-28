@@ -4,113 +4,99 @@ This document describes the system's components, interactions, data flows, and i
 
 ## Component Diagram
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│                 clutter-system namespace (K8s)               │
-│                                                              │
-│  ┌───────────────────────────────────────────────────────┐   │
-│  │            Control Plane (Rust / Axum)                 │   │
-│  │                                                       │   │
-│  │  ┌──────────┐  ┌──────────┐  ┌─────────────────────┐ │   │
-│  │  │  Swarm   │  │  NATS    │  │  Dashboard API       │ │   │
-│  │  │  Worker  │  │  Sub     │  │  HTTP + WebSocket /ws│ │   │
-│  │  └────┬─────┘  └────┬─────┘  └──────────┬──────────┘ │   │
-│  │       │             │    broadcast chan   │            │   │
-│  └───────┼─────────────┼────────────────────┼────────────┘   │
-│          │             │                    │                 │
-│    K8s API│             │                    │WebSocket        │
-│          ▼             │                    ▼                 │
-│  ┌──────────────┐      │            ┌──────────────┐         │
-│  │  K8s Module  │      │            │  Dashboard   │         │
-│  │  (kube-rs)   │      │            │  (nginx+Vite)│         │
-│  └──────┬───────┘      │            └──────────────┘         │
-│         │ creates ns   │                                      │
-│         ▼              ▼                                      │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐       │
-│  │   NATS       │  │  SurrealDB   │  │   Embedder   │       │
-│  │  (JetStream) │  │  (RocksDB/   │  │  (Python)    │       │
-│  │              │  │   memory)    │  │              │       │
-│  └──────────────┘  └──────────────┘  └──────────────┘       │
-└──────────────────────────────────────────────────────────────┘
+```mermaid
+graph TD
+    subgraph KNS["clutter-system namespace (K8s)"]
+        subgraph CP["Control Plane (Rust / Axum)"]
+            SW[Swarm Worker]
+            NS[NATS Sub]
+            DAPI["Dashboard API<br/>HTTP + WebSocket /ws"]
+        end
 
-         K8s provisions agent namespaces:
+        SW -->|K8s API| K8S["K8s Module<br/>(kube-rs)"]
+        NS ---|broadcast chan| DAPI
+        DAPI -->|WebSocket| DASH["Dashboard<br/>(nginx + Vite)"]
 
-┌──────────────────────┐   ┌──────────────────────┐
-│  clutter-agent-1     │   │  clutter-agent-2     │
-│  ┌────────────────┐  │   │  ┌────────────────┐  │
-│  │  Agent Pod     │  │   │  │  Agent Pod     │  │
-│  │  (bash loop)   │  │   │  │  (bash loop)   │  │
-│  │  claude CLI    │  │   │  │  claude CLI    │  │
-│  │  helm / kubectl│  │   │  │  helm / kubectl│  │
-│  └────────────────┘  │   │  └────────────────┘  │
-│  NetworkPolicy:      │   │  NetworkPolicy:      │
-│  deny-all except     │   │  deny-all except     │
-│  kube-dns + HTTPS +  │   │  kube-dns + HTTPS +  │
-│  clutter-system      │   │  clutter-system      │
-└──────────────────────┘   └──────────────────────┘
+        K8S -->|creates ns| NATS["NATS<br/>(JetStream)"]
+        K8S --> SDB["SurrealDB<br/>(RocksDB / memory)"]
+        K8S --> EMB["Embedder<br/>(Python)"]
+        NS --> NATS
+        NS --> SDB
+    end
+
+    K8S -->|provisions| A1NS
+    K8S -->|provisions| A2NS
+
+    subgraph A1NS["clutter-agent-1"]
+        A1["Agent Pod<br/>bash loop, claude CLI<br/>helm / kubectl"]
+        A1NP["NetworkPolicy: deny-all except<br/>kube-dns + HTTPS + clutter-system"]
+    end
+
+    subgraph A2NS["clutter-agent-2"]
+        A2["Agent Pod<br/>bash loop, claude CLI<br/>helm / kubectl"]
+        A2NP["NetworkPolicy: deny-all except<br/>kube-dns + HTTPS + clutter-system"]
+    end
 ```
 
 ## Agent State Machine
 
-```
-              ┌─────────────────────┐
-              │                     │ (retry on transient failure)
-              ▼                     │
-┌──────────┐  ┌──────────┐  ┌──────────────┐  ┌────────┐
-│ starting │─►│ cloning  │─►│   running    │─►│  done  │
-└──────────┘  └──────────┘  └──────┬───────┘  └────────┘
-                                   │
-                    ┌──────────────┤
-                    ▼              │
-             ┌────────────┐        │
-             │  claude fix│        │  (each test failure
-             │  iteration │        │   invokes claude)
-             └─────┬──────┘        │
-                   │               │
-                   └───────────────┘ (rebuild + redeploy)
-                   │ (MAX_RETRIES exhausted)
-                   ▼
-              ┌─────────┐
-              │  failed  │
-              └──────────┘
+```mermaid
+stateDiagram-v2
+    [*] --> starting
+    starting --> cloning
+    cloning --> running
+    running --> done
+    running --> claude_fix: test failure
+    claude_fix: claude fix iteration
+    claude_fix --> running: rebuild + redeploy
+    running --> running: retry on transient failure
+    claude_fix --> failed: MAX_RETRIES exhausted
+    done --> [*]
+    failed --> [*]
 ```
 
 ## Data Flow
 
 ### Agent conversation → dashboard
 
-```
-Agent (bash)
-  ├─► POST /api/conversation  ──► Broadcaster ──► /ws WebSocket ──► Browser
-  └─► NATS agent.{id}.conversation
-           └─► Embedder
-                   ├─► chunk text
-                   ├─► embed (Ollama / OpenAI)
-                   └─► SurrealDB knowledge table
+```mermaid
+flowchart LR
+    Agent["Agent (bash)"] --> POST["POST /api/conversation"]
+    POST --> BC[Broadcaster]
+    BC --> WS["/ws WebSocket"]
+    WS --> Browser
+
+    Agent --> NATS["NATS agent.{id}.conversation"]
+    NATS --> Embedder
+    Embedder --> chunk["chunk text"]
+    Embedder --> embed["embed (Ollama / OpenAI)"]
+    Embedder --> SDB["SurrealDB knowledge table"]
 ```
 
 ### Pipeline events → dashboard
 
-```
-Agent (bash)
-  └─► NATS agent.{id}.pipeline
-           └─► Control Plane NATS subscriber
-                   ├─► SurrealDB events table
-                   └─► Broadcaster ──► /ws WebSocket ──► Browser
+```mermaid
+flowchart LR
+    Agent["Agent (bash)"] --> NATS["NATS agent.{id}.pipeline"]
+    NATS --> CPNS["Control Plane NATS subscriber"]
+    CPNS --> SDB["SurrealDB events table"]
+    CPNS --> BC[Broadcaster]
+    BC --> WS["/ws WebSocket"]
+    WS --> Browser
 ```
 
 ### Task lifecycle
 
-```
-Operator / Dashboard
-  └─► POST /api/tasks
-          └─► SurrealDB tasks table
-                  └─► Swarm worker polls, claims (atomic tx)
-                          └─► K8s: provision namespace + deploy agent pod
-                                  └─► Agent runs feedback loop
-                                          └─► PATCH /api/tasks/:id (PR URL)
-                                                  └─► SurrealDB update
-                                                  └─► WsEvent::TaskUpdate
+```mermaid
+flowchart TD
+    Op["Operator / Dashboard"] --> POST["POST /api/tasks"]
+    POST --> SDB["SurrealDB tasks table"]
+    SDB --> Swarm["Swarm worker polls, claims (atomic tx)"]
+    Swarm --> K8S["K8s: provision namespace + deploy agent pod"]
+    K8S --> Agent["Agent runs feedback loop"]
+    Agent --> PATCH["PATCH /api/tasks/:id (PR URL)"]
+    PATCH --> Update["SurrealDB update"]
+    PATCH --> WS["WsEvent::TaskUpdate"]
 ```
 
 ## K8s Isolation Model
@@ -140,13 +126,11 @@ Each agent namespace is provisioned by `k8s.rs` with:
 
 ## Scaling Path
 
-```
-Phase 1          Phase 2-3              Phase 4 (planned)
-─────────        ──────────             ──────────────────
-Single agent     OrbStack K8s           k3s multi-node
-Local only       Single host            Multiple bare-metal nodes
-File state       NATS + SurrealDB       HPA (KEDA) on embedder
-Manual poll      Event-driven WS        Resource-aware + queue depth metrics
-No cache         Named volumes          Shared PVC cache
-Plain Docker     Airgapped K8s ns       Vault / ESO for secrets
-```
+| | Phase 1 | Phase 2-3 | Phase 4 (planned) |
+|---|---|---|---|
+| **Agents** | Single agent | OrbStack K8s | k3s multi-node |
+| **Hosts** | Local only | Single host | Multiple bare-metal nodes |
+| **State** | File state | NATS + SurrealDB | HPA (KEDA) on embedder |
+| **Updates** | Manual poll | Event-driven WS | Resource-aware + queue depth metrics |
+| **Cache** | No cache | Named volumes | Shared PVC cache |
+| **Isolation** | Plain Docker | Airgapped K8s ns | Vault / ESO for secrets |

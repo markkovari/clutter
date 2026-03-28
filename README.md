@@ -4,29 +4,21 @@ Multi-agent orchestration system that parallelizes code changes across monorepos
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────┐
-│                    Control Plane (Rust/Axum)             │
-│   ┌────────────┐  ┌──────────┐  ┌───────────────────┐  │
-│   │ Swarm      │  │  NATS    │  │ Dashboard API     │  │
-│   │ Worker     │  │  Sub     │  │ HTTP + WebSocket  │  │
-│   └─────┬──────┘  └────┬─────┘  └────────┬──────────┘  │
-│         │              │                  │              │
-└─────────┼──────────────┼──────────────────┼──────────────┘
-          │              │                  │
-    K8s / Docker         │                  │ WebSocket
-          │              │                  │
-   ┌──────┴───────┐  ┌───┴────┐   ┌────────┴─────────┐
-   │ Agent Pods   │  │  NATS  │   │    Dashboard     │
-   │ (isolated)   │  │JetStrm │   │  (React + Vite)  │
-   └──────────────┘  └───┬────┘   └──────────────────┘
-                         │
-              ┌──────────┼──────────┐
-              │          │          │
-        ┌─────┴───┐ ┌───┴─────┐ ┌─┴──────────┐
-        │SurrealDB│ │Embedder │ │ Knowledge  │
-        │         │ │ (Rust)  │ │ (vectors)  │
-        └─────────┘ └─────────┘ └────────────┘
+```mermaid
+graph TD
+    subgraph CP["Control Plane (Rust/Axum)"]
+        SW[Swarm Worker]
+        NS[NATS Sub]
+        DA[Dashboard API<br/>HTTP + WebSocket]
+    end
+
+    SW -->|K8s / Docker| AP[Agent Pods<br/>isolated]
+    NS --- NATS[NATS JetStream]
+    DA -->|WebSocket| DASH[Dashboard<br/>React + Vite]
+
+    NATS --- SDB[SurrealDB]
+    NATS --- EMB[Embedder<br/>Rust]
+    NATS --- KN[Knowledge<br/>vectors]
 ```
 
 The **control plane** is a Rust binary (Axum) that manages the full agent lifecycle: provisioning isolated namespaces, distributing tasks from a queue, subscribing to NATS events, persisting state in SurrealDB, and pushing real-time updates to the dashboard over WebSocket.
@@ -67,10 +59,15 @@ Each agent runs in its own namespace (K8s) or network namespace (Docker) with:
 
 ## Task Lifecycle
 
-```
-POST /api/tasks ─► SurrealDB ─► Swarm worker claims (atomic tx)
-    ─► Provision agent namespace ─► Agent runs pipeline
-    ─► NATS events ─► SurrealDB + WebSocket ─► Dashboard
+```mermaid
+flowchart LR
+    A[POST /api/tasks] --> B[SurrealDB]
+    B --> C[Swarm worker claims<br/>atomic tx]
+    C --> D[Provision agent namespace]
+    D --> E[Agent runs pipeline]
+    E --> F[NATS events]
+    F --> G[SurrealDB + WebSocket]
+    G --> H[Dashboard]
 ```
 
 Tasks follow the state machine: `open → claimed → in_progress → done | failed`. Agents claim tasks atomically via SurrealDB transactions -- first claim wins, others move on.

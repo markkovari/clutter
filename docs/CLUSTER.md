@@ -91,17 +91,41 @@ kubectl patch deployment metrics-server -n kube-system \
 
 ### How credentials flow to agent containers
 
-```
-Host machine
-  ~/.claude/                → bind-mount → /home/agent/.claude/
-  ~/.claude.json            → bind-mount → /home/agent/.claude.json
-  macOS Keychain            → extract    → /home/agent/.claude/.credentials.json
-  ~/.ssh/                   → bind-mount → /home/agent/.ssh-host/ (read-only)
-  ~/.ssh/config             → rewrite    → /home/agent/.ssh/config (macOS directives stripped)
-  ~/.kube/config            → bind-mount → /home/agent/.kube/config (read-only)
-  ~/.config/gh/             → bind-mount → /home/agent/.config/gh/ (read-only)
-  gh auth token             → env var    → GH_TOKEN
-  $ANTHROPIC_API_KEY        → env var    → ANTHROPIC_API_KEY (if set)
+```mermaid
+flowchart LR
+    subgraph Host["Host machine"]
+        HC["~/.claude/"]
+        HCJ["~/.claude.json"]
+        MK["macOS Keychain"]
+        HS["~/.ssh/"]
+        HSC["~/.ssh/config"]
+        HK["~/.kube/config"]
+        HGH["~/.config/gh/"]
+        GAT["gh auth token"]
+        AAK["$ANTHROPIC_API_KEY"]
+    end
+
+    subgraph Agent["Agent container"]
+        AC["/home/agent/.claude/"]
+        ACJ["/home/agent/.claude.json"]
+        ACR["/home/agent/.claude/.credentials.json"]
+        ASH["/home/agent/.ssh-host/ (read-only)"]
+        ASC["/home/agent/.ssh/config"]
+        AKC["/home/agent/.kube/config (read-only)"]
+        AGH["/home/agent/.config/gh/ (read-only)"]
+        EGH["GH_TOKEN"]
+        EAK["ANTHROPIC_API_KEY"]
+    end
+
+    HC -->|bind-mount| AC
+    HCJ -->|bind-mount| ACJ
+    MK -->|extract| ACR
+    HS -->|bind-mount| ASH
+    HSC -->|rewrite| ASC
+    HK -->|bind-mount| AKC
+    HGH -->|bind-mount| AGH
+    GAT -->|env var| EGH
+    AAK -->|env var| EAK
 ```
 
 ### Docker backend specifics
@@ -114,16 +138,27 @@ Host machine
 
 Credentials are packaged into K8s Secrets on each job creation — no `hostPath` mounts. This means agents can be scheduled on **any node** in the cluster.
 
-```
-Host machine (control-plane)
-  ~/.ssh/*              → read once → K8s Secret "creds-ssh-{job}"
-  ~/.ssh/config         → rewrite  → K8s Secret (macOS directives stripped)
-  macOS Keychain        → extract  → K8s Secret "creds-claude-{job}" (.credentials.json)
-  ~/.claude.json        → read     → K8s Secret (claude.json)
-  ~/.kube/config        → read     → K8s Secret (kube-config)
+```mermaid
+flowchart TD
+    subgraph Host["Host machine (control-plane)"]
+        SSH["~/.ssh/*"]
+        SSHC["~/.ssh/config"]
+        MK["macOS Keychain"]
+        CJ["~/.claude.json"]
+        KC["~/.kube/config"]
+    end
 
-  K8s Secrets → init container → copies to writable emptyDir volumes
-  Agent pod mounts emptyDirs at /home/agent/.ssh and /home/agent/.claude
+    SSH -->|read once| S1["K8s Secret creds-ssh-{job}"]
+    SSHC -->|rewrite| S1
+    MK -->|extract| S2["K8s Secret creds-claude-{job}"]
+    CJ -->|read| S2
+    KC -->|read| S3["K8s Secret kube-config"]
+
+    S1 --> INIT["init container"]
+    S2 --> INIT
+    S3 --> INIT
+
+    INIT -->|copies to writable emptyDir| POD["Agent pod<br/>/home/agent/.ssh<br/>/home/agent/.claude"]
 ```
 
 - Init container (`busybox`) copies Secret contents into writable emptyDir volumes
