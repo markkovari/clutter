@@ -1,5 +1,6 @@
 // Public API for integration tests
 pub mod broadcast;
+pub mod cluster;
 pub mod conflicts;
 pub mod dashboard;
 pub mod docker;

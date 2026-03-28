@@ -1,4 +1,4 @@
-import type { Task, Project, PipelineEvent, KnowledgeChunk } from "@clutter/types";
+import type { Task, Project, PipelineEvent, KnowledgeChunk, ClusterInfo } from "@clutter/types";
 
 const BASE = "";
 
@@ -73,5 +73,8 @@ export const api = {
   },
   agents: {
     kill: (id: string) => fetch(`${BASE}/api/agents/${id}/kill`, { method: "POST" }),
+  },
+  cluster: {
+    info: () => json<ClusterInfo>("/api/cluster"),
   },
 };

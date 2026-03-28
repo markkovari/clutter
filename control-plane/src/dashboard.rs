@@ -28,6 +28,8 @@ pub struct AppState {
     /// NATS URL for task-available notifications (None = no NATS)
     pub nats_url: Option<String>,
     pub resource_monitor: Option<ResourceMonitor>,
+    /// Container backend: "docker" or "k8s"
+    pub backend: String,
 }
 
 #[allow(dead_code)]
@@ -42,11 +44,28 @@ pub fn build_router_with_nats(
     nats_url: Option<String>,
     resource_monitor: Option<ResourceMonitor>,
 ) -> Router {
+    build_router_full(
+        store,
+        broadcaster,
+        nats_url,
+        resource_monitor,
+        "docker".into(),
+    )
+}
+
+pub fn build_router_full(
+    store: Arc<EventStore>,
+    broadcaster: Broadcaster,
+    nats_url: Option<String>,
+    resource_monitor: Option<ResourceMonitor>,
+    backend: String,
+) -> Router {
     let state = AppState {
         store,
         broadcaster,
         nats_url,
         resource_monitor,
+        backend,
     };
 
     // Serve static files from ./static if the directory exists, falling back
@@ -95,12 +114,14 @@ pub fn build_router_with_nats(
         .route("/api/agents/:id/kill", post(kill_agent))
         .route("/api/metrics", get(metrics))
         .route("/api/stats", get(stats))
+        .route("/api/cluster", get(cluster_info))
         .route("/api/health", get(health))
         .nest_service("/", ServeDir::new(serve_dir))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
+#[allow(dead_code)]
 pub async fn serve(
     store: Arc<EventStore>,
     broadcaster: Broadcaster,
@@ -108,7 +129,26 @@ pub async fn serve(
     nats_url: Option<String>,
     resource_monitor: Option<ResourceMonitor>,
 ) -> anyhow::Result<()> {
-    let app = build_router_with_nats(store, broadcaster, nats_url, resource_monitor);
+    serve_with_backend(
+        store,
+        broadcaster,
+        port,
+        nats_url,
+        resource_monitor,
+        "docker".into(),
+    )
+    .await
+}
+
+pub async fn serve_with_backend(
+    store: Arc<EventStore>,
+    broadcaster: Broadcaster,
+    port: u16,
+    nats_url: Option<String>,
+    resource_monitor: Option<ResourceMonitor>,
+    backend: String,
+) -> anyhow::Result<()> {
+    let app = build_router_full(store, broadcaster, nats_url, resource_monitor, backend);
 
     let addr = format!("0.0.0.0:{port}");
     info!(addr = %addr, "Dashboard API + WebSocket listening");
@@ -778,6 +818,18 @@ async fn stats(
 
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status": "ok"}))
+}
+
+async fn cluster_info(
+    State(state): State<AppState>,
+) -> Result<Json<crate::cluster::ClusterInfo>, (StatusCode, String)> {
+    let info = if state.backend == "k8s" {
+        crate::cluster::get_cluster_info_k8s().await
+    } else {
+        crate::cluster::get_cluster_info_docker().await
+    };
+    info.map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 // ── Resource metrics ─────────────────────────────────────────────────────────
