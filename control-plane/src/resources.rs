@@ -10,7 +10,7 @@ use tracing::{debug, warn};
 use crate::broadcast::{Broadcaster, WsEvent};
 
 /// Snapshot of system-wide resource usage.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SystemMetrics {
     pub cpu_usage_pct: f32,
     pub memory_used_mb: u64,
@@ -20,7 +20,7 @@ pub struct SystemMetrics {
 }
 
 /// Per-agent resource snapshot (populated when running Docker containers).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AgentMetrics {
     pub agent_id: String,
     pub cpu_usage_pct: f32,
@@ -29,7 +29,7 @@ pub struct AgentMetrics {
 }
 
 /// Combined metrics response for the API.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct MetricsSnapshot {
     pub system: SystemMetrics,
     pub agents: Vec<AgentMetrics>,

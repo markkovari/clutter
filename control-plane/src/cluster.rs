@@ -8,7 +8,7 @@ const AGENT_CPU_MILLICORES: u64 = 500; // 0.5 core per agent
 const AGENT_MEMORY_MB: u64 = 512; // 512 MB per agent
 
 /// Full cluster snapshot returned by the API.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct ClusterInfo {
     pub backend: String,
     pub nodes: Vec<NodeInfo>,
@@ -17,7 +17,7 @@ pub struct ClusterInfo {
     pub schedulable_slots: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct NodeInfo {
     pub name: String,
     pub status: String,
@@ -29,7 +29,7 @@ pub struct NodeInfo {
     pub version: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct ClusterTotals {
     pub node_count: usize,
     pub nodes_ready: usize,
@@ -39,7 +39,7 @@ pub struct ClusterTotals {
     pub memory_allocatable_mb: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct AgentJobInfo {
     pub name: String,
     pub namespace: String,

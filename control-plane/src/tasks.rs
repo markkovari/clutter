@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// A project groups related tasks and provides a default repo URL.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
 pub struct Project {
     pub id: Option<String>,
     pub name: String,
@@ -28,7 +28,7 @@ impl Project {
 }
 
 /// A unit of work that agents can claim and execute.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
 pub struct Task {
     pub id: Option<String>,
     pub description: String,
@@ -75,7 +75,7 @@ fn deser_u32_or_null_3<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D:
     Option::<u32>::deserialize(d).map(|v| v.unwrap_or(3))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     Open,

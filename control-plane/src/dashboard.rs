@@ -15,6 +15,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::{cors::CorsLayer, services::ServeDir};
 use tracing::info;
+use utoipa::OpenApi;
 
 use crate::broadcast::{Broadcaster, WsEvent};
 use crate::resources::ResourceMonitor;
@@ -31,6 +32,53 @@ pub struct AppState {
     /// Container backend: "docker" or "k8s"
     pub backend: String,
 }
+
+// ── OpenAPI specification ────────────────────────────────────────────────────
+
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "Clutter Control Plane API",
+        version = "0.1.0",
+        description = "Multi-agent orchestration system for parallelizing code changes across monorepos."
+    ),
+    paths(
+        list_tasks, create_task, get_task, update_task, patch_task, delete_task,
+        requeue_task, heartbeat_task, list_task_events,
+        list_events, list_failures,
+        list_projects, create_project, get_project, update_project, delete_project,
+        list_project_tasks, create_project_task, project_stats,
+        list_templates, create_template, delete_template,
+        list_knowledge, create_knowledge, search_knowledge, semantic_search,
+        browse_knowledge, delete_knowledge,
+        ingest_conversation, kill_agent, metrics, stats, cluster_info, health,
+        openapi_spec,
+    ),
+    components(schemas(
+        crate::tasks::Task, crate::tasks::TaskStatus, crate::tasks::Project,
+        crate::events::PipelineEvent, crate::events::EventStatus,
+        crate::store::KnowledgeChunk, crate::store::ProjectStats,
+        crate::store::TaskTemplate, crate::store::Stats,
+        crate::cluster::ClusterInfo, crate::cluster::NodeInfo,
+        crate::cluster::ClusterTotals, crate::cluster::AgentJobInfo,
+        crate::resources::MetricsSnapshot, crate::resources::SystemMetrics,
+        crate::resources::AgentMetrics,
+        CreateTaskBody, CreateProjectBody, UpdateProjectBody, CreateProjectTaskBody,
+        CreateTemplateBody, PatchTaskBody, UpdateTaskBody, CreateKnowledgeBody,
+        ConversationTurn, BrowseResponse, IdResponse, HealthResponse,
+        KillAgentResponse,
+    )),
+    tags(
+        (name = "tasks", description = "Task management — create, list, update, and lifecycle operations"),
+        (name = "projects", description = "Project management — group tasks by repository"),
+        (name = "events", description = "Pipeline event history"),
+        (name = "knowledge", description = "Knowledge base — store, search, and browse agent knowledge"),
+        (name = "templates", description = "Task templates for projects"),
+        (name = "agents", description = "Agent lifecycle operations"),
+        (name = "system", description = "Health, metrics, cluster info, and statistics"),
+    )
+)]
+pub struct ApiDoc;
 
 #[allow(dead_code)]
 /// Build the Axum router — exposed for integration tests.
@@ -122,6 +170,7 @@ pub fn build_router_full(
         .route("/api/stats", get(stats))
         .route("/api/cluster", get(cluster_info))
         .route("/api/health", get(health))
+        .route("/api/openapi.json", get(openapi_spec))
         .nest_service("/", ServeDir::new(serve_dir))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -170,6 +219,21 @@ pub async fn serve_with_backend(
     Ok(())
 }
 
+// ── OpenAPI spec endpoint ────────────────────────────────────────────────────
+
+/// Serve the OpenAPI 3.1 JSON specification.
+#[utoipa::path(
+    get,
+    path = "/api/openapi.json",
+    tag = "system",
+    responses(
+        (status = 200, description = "OpenAPI specification", content_type = "application/json")
+    )
+)]
+async fn openapi_spec() -> Json<utoipa::openapi::OpenApi> {
+    Json(ApiDoc::openapi())
+}
+
 // ── WebSocket ─────────────────────────────────────────────────────────────────
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
@@ -189,17 +253,53 @@ async fn handle_ws(mut socket: WebSocket, broadcaster: Broadcaster) {
     }
 }
 
+// ── Shared response schemas ─────────────────────────────────────────────────
+
+/// Generic ID response returned when creating a resource.
+#[derive(Serialize, utoipa::ToSchema)]
+struct IdResponse {
+    id: String,
+}
+
+/// Health check response.
+#[derive(Serialize, utoipa::ToSchema)]
+struct HealthResponse {
+    status: String,
+}
+
+/// Response from killing an agent.
+#[derive(Serialize, utoipa::ToSchema)]
+struct KillAgentResponse {
+    agent_id: String,
+    tasks_failed: u32,
+}
+
 // ── Conversation ingest ───────────────────────────────────────────────────────
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct ConversationTurn {
+    /// Unique identifier of the agent sending this turn.
     agent_id: String,
+    /// Task ID this conversation turn belongs to.
     task_id: String,
+    /// Role of the speaker (e.g. "user", "assistant").
     role: String,
+    /// Content of the conversation turn.
     content: String,
+    /// ISO 8601 timestamp of when the turn occurred.
     timestamp: String,
 }
 
+/// Ingest a conversation turn from an agent and broadcast it via WebSocket.
+#[utoipa::path(
+    post,
+    path = "/api/conversation",
+    tag = "agents",
+    request_body = ConversationTurn,
+    responses(
+        (status = 202, description = "Conversation turn accepted")
+    )
+)]
 async fn ingest_conversation(
     State(state): State<AppState>,
     Json(turn): Json<ConversationTurn>,
@@ -216,6 +316,16 @@ async fn ingest_conversation(
 
 // ── Projects ─────────────────────────────────────────────────────────────────
 
+/// List all projects.
+#[utoipa::path(
+    get,
+    path = "/api/projects",
+    tag = "projects",
+    responses(
+        (status = 200, description = "List of all projects", body = Vec<crate::tasks::Project>),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn list_projects(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<crate::tasks::Project>>, (StatusCode, String)> {
@@ -227,13 +337,27 @@ async fn list_projects(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct CreateProjectBody {
+    /// Human-readable project name.
     name: String,
+    /// Git repository URL for this project.
     repo_url: String,
+    /// Optional project description.
     description: Option<String>,
 }
 
+/// Create a new project.
+#[utoipa::path(
+    post,
+    path = "/api/projects",
+    tag = "projects",
+    request_body = CreateProjectBody,
+    responses(
+        (status = 200, description = "Project created", body = IdResponse),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn create_project(
     State(state): State<AppState>,
     Json(body): Json<CreateProjectBody>,
@@ -248,6 +372,18 @@ async fn create_project(
     Ok(Json(serde_json::json!({"id": id})))
 }
 
+/// Get a project by ID.
+#[utoipa::path(
+    get,
+    path = "/api/projects/{id}",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project ID")),
+    responses(
+        (status = 200, description = "Project found", body = crate::tasks::Project),
+        (status = 404, description = "Project not found"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn get_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -259,13 +395,29 @@ async fn get_project(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct UpdateProjectBody {
+    /// New project name (omit to leave unchanged).
     name: Option<String>,
+    /// New repository URL (omit to leave unchanged).
     repo_url: Option<String>,
+    /// New description — pass null to clear, omit to leave unchanged.
+    #[schema(value_type = Option<String>)]
     description: Option<serde_json::Value>,
 }
 
+/// Update a project by ID.
+#[utoipa::path(
+    put,
+    path = "/api/projects/{id}",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project ID")),
+    request_body = UpdateProjectBody,
+    responses(
+        (status = 200, description = "Project updated"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn update_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -285,6 +437,17 @@ async fn update_project(
     Ok(StatusCode::OK)
 }
 
+/// Delete a project by ID.
+#[utoipa::path(
+    delete,
+    path = "/api/projects/{id}",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project ID")),
+    responses(
+        (status = 204, description = "Project deleted"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn delete_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -297,6 +460,17 @@ async fn delete_project(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// List all tasks belonging to a project.
+#[utoipa::path(
+    get,
+    path = "/api/projects/{id}/tasks",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project ID")),
+    responses(
+        (status = 200, description = "List of project tasks", body = Vec<Task>),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn list_project_tasks(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -309,11 +483,25 @@ async fn list_project_tasks(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct CreateProjectTaskBody {
+    /// Task description — what the agent should do.
     description: String,
 }
 
+/// Create a new task within a project, inheriting its repo_url.
+#[utoipa::path(
+    post,
+    path = "/api/projects/{id}/tasks",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project ID")),
+    request_body = CreateProjectTaskBody,
+    responses(
+        (status = 200, description = "Task created", body = IdResponse),
+        (status = 404, description = "Project not found"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn create_project_task(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -351,6 +539,17 @@ async fn create_project_task(
     Ok(Json(serde_json::json!({"id": id})))
 }
 
+/// Get statistics for a project (task counts, knowledge count).
+#[utoipa::path(
+    get,
+    path = "/api/projects/{id}/stats",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project ID")),
+    responses(
+        (status = 200, description = "Project statistics", body = crate::store::ProjectStats),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn project_stats(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -365,6 +564,17 @@ async fn project_stats(
 
 // ── Task templates ───────────────────────────────────────────────────────────
 
+/// List task templates for a project.
+#[utoipa::path(
+    get,
+    path = "/api/projects/{id}/templates",
+    tag = "templates",
+    params(("id" = String, Path, description = "Project ID")),
+    responses(
+        (status = 200, description = "List of templates", body = Vec<crate::store::TaskTemplate>),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn list_templates(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -377,12 +587,26 @@ async fn list_templates(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct CreateTemplateBody {
+    /// Template name.
     name: String,
+    /// Template description — becomes the task description when instantiated.
     description: String,
 }
 
+/// Create a task template within a project.
+#[utoipa::path(
+    post,
+    path = "/api/projects/{id}/templates",
+    tag = "templates",
+    params(("id" = String, Path, description = "Project ID")),
+    request_body = CreateTemplateBody,
+    responses(
+        (status = 201, description = "Template created"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn create_template(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -396,6 +620,17 @@ async fn create_template(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+/// Delete a task template by ID.
+#[utoipa::path(
+    delete,
+    path = "/api/templates/{id}",
+    tag = "templates",
+    params(("id" = String, Path, description = "Template ID")),
+    responses(
+        (status = 204, description = "Template deleted"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn delete_template(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -410,6 +645,16 @@ async fn delete_template(
 
 // ── Tasks ─────────────────────────────────────────────────────────────────────
 
+/// List all tasks across all projects.
+#[utoipa::path(
+    get,
+    path = "/api/tasks",
+    tag = "tasks",
+    responses(
+        (status = 200, description = "List of all tasks", body = Vec<Task>),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn list_tasks(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Task>>, (StatusCode, String)> {
@@ -421,12 +666,25 @@ async fn list_tasks(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct CreateTaskBody {
+    /// Task description — what the agent should do.
     description: String,
+    /// Optional Git repository URL (overrides project default).
     repo_url: Option<String>,
 }
 
+/// Create a new standalone task (not attached to a project).
+#[utoipa::path(
+    post,
+    path = "/api/tasks",
+    tag = "tasks",
+    request_body = CreateTaskBody,
+    responses(
+        (status = 200, description = "Task created", body = IdResponse),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn create_task(
     State(state): State<AppState>,
     Json(body): Json<CreateTaskBody>,
@@ -453,12 +711,26 @@ async fn create_task(
     Ok(Json(serde_json::json!({"id": id})))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct PatchTaskBody {
+    /// Pull request URL to associate with the completed task.
     pr_url: Option<String>,
+    /// Git branch name the agent worked on.
     branch_name: Option<String>,
 }
 
+/// Patch a task with completion metadata (pr_url, branch_name) and mark it done.
+#[utoipa::path(
+    patch,
+    path = "/api/tasks/{id}",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task ID")),
+    request_body = PatchTaskBody,
+    responses(
+        (status = 200, description = "Task patched"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn patch_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -485,6 +757,18 @@ async fn patch_task(
     Ok(StatusCode::OK)
 }
 
+/// Get a task by ID.
+#[utoipa::path(
+    get,
+    path = "/api/tasks/{id}",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task ID")),
+    responses(
+        (status = 200, description = "Task found", body = Task),
+        (status = 404, description = "Task not found"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn get_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -496,13 +780,27 @@ async fn get_task(
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct UpdateTaskBody {
+    /// New task description (omit to leave unchanged).
     description: Option<String>,
-    /// Pass null explicitly to clear, omit to leave unchanged
+    /// New repository URL — pass null to clear, omit to leave unchanged.
+    #[schema(value_type = Option<String>)]
     repo_url: Option<serde_json::Value>,
 }
 
+/// Update a task's description and/or repo_url.
+#[utoipa::path(
+    put,
+    path = "/api/tasks/{id}",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task ID")),
+    request_body = UpdateTaskBody,
+    responses(
+        (status = 200, description = "Task updated"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn update_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -530,6 +828,17 @@ async fn update_task(
     Ok(StatusCode::OK)
 }
 
+/// Delete a task by ID.
+#[utoipa::path(
+    delete,
+    path = "/api/tasks/{id}",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task ID")),
+    responses(
+        (status = 204, description = "Task deleted"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn delete_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -549,6 +858,17 @@ async fn delete_task(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Requeue a failed task, resetting it to "open" status for retry.
+#[utoipa::path(
+    post,
+    path = "/api/tasks/{id}/requeue",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task ID")),
+    responses(
+        (status = 200, description = "Task requeued"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn requeue_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -577,6 +897,17 @@ async fn requeue_task(
     Ok(StatusCode::OK)
 }
 
+/// Send a heartbeat for an in-progress task to prevent timeout.
+#[utoipa::path(
+    post,
+    path = "/api/tasks/{id}/heartbeat",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task ID")),
+    responses(
+        (status = 204, description = "Heartbeat recorded"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn heartbeat_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -597,6 +928,20 @@ struct EventQuery {
     limit: Option<usize>,
 }
 
+/// List pipeline events, optionally filtered by agent.
+#[utoipa::path(
+    get,
+    path = "/api/events",
+    tag = "events",
+    params(
+        ("agent" = Option<String>, Query, description = "Filter events by agent ID"),
+        ("limit" = Option<usize>, Query, description = "Maximum number of events to return (default 50)")
+    ),
+    responses(
+        (status = 200, description = "List of pipeline events", body = Vec<crate::events::PipelineEvent>),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn list_events(
     State(state): State<AppState>,
     Query(q): Query<EventQuery>,
@@ -612,6 +957,16 @@ async fn list_events(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+/// List pipeline events with failure status from the last 24 hours.
+#[utoipa::path(
+    get,
+    path = "/api/events/failures",
+    tag = "events",
+    responses(
+        (status = 200, description = "List of failed events from the last 24 hours", body = Vec<crate::events::PipelineEvent>),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn list_failures(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<crate::events::PipelineEvent>>, (StatusCode, String)> {
@@ -623,6 +978,17 @@ async fn list_failures(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+/// List pipeline events for a specific task.
+#[utoipa::path(
+    get,
+    path = "/api/tasks/{id}/events",
+    tag = "events",
+    params(("id" = String, Path, description = "Task ID")),
+    responses(
+        (status = 200, description = "List of events for this task", body = Vec<crate::events::PipelineEvent>),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn list_task_events(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -649,17 +1015,38 @@ struct KnowledgeListQuery {
     limit: Option<usize>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::ToSchema)]
 struct CreateKnowledgeBody {
+    /// The knowledge content to store.
     content: String,
+    /// Source identifier (e.g. file path, URL).
     source: String,
+    /// Optional tags for categorization.
     tags: Option<Vec<String>>,
+    /// Agent that produced this knowledge.
     agent_id: Option<String>,
+    /// Role context (e.g. "assistant", "user").
     role: Option<String>,
+    /// Project this knowledge belongs to.
     project_id: Option<String>,
+    /// Task this knowledge was generated from.
     task_id: Option<String>,
 }
 
+/// List knowledge chunks, optionally filtered by tag.
+#[utoipa::path(
+    get,
+    path = "/api/knowledge",
+    tag = "knowledge",
+    params(
+        ("tag" = Option<String>, Query, description = "Filter by tag"),
+        ("limit" = Option<usize>, Query, description = "Maximum results (default 50)")
+    ),
+    responses(
+        (status = 200, description = "List of knowledge chunks", body = Vec<crate::store::KnowledgeChunk>),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn list_knowledge(
     State(state): State<AppState>,
     Query(q): Query<KnowledgeListQuery>,
@@ -672,6 +1059,17 @@ async fn list_knowledge(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+/// Store a new knowledge chunk.
+#[utoipa::path(
+    post,
+    path = "/api/knowledge",
+    tag = "knowledge",
+    request_body = CreateKnowledgeBody,
+    responses(
+        (status = 201, description = "Knowledge chunk created"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn create_knowledge(
     State(state): State<AppState>,
     Json(body): Json<CreateKnowledgeBody>,
@@ -699,6 +1097,20 @@ async fn create_knowledge(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+/// Search knowledge chunks by keyword.
+#[utoipa::path(
+    get,
+    path = "/api/knowledge/search",
+    tag = "knowledge",
+    params(
+        ("q" = String, Query, description = "Search query string"),
+        ("limit" = Option<usize>, Query, description = "Maximum results (default 5)")
+    ),
+    responses(
+        (status = 200, description = "Matching knowledge chunks", body = Vec<crate::store::KnowledgeChunk>),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn search_knowledge(
     State(state): State<AppState>,
     Query(q): Query<KnowledgeQuery>,
@@ -719,6 +1131,19 @@ struct SemanticQuery {
 
 /// Semantic search — embeds the query via Ollama/OpenAI, then finds similar chunks.
 /// Falls back to keyword search if embedding fails or no vectors stored.
+#[utoipa::path(
+    get,
+    path = "/api/knowledge/semantic",
+    tag = "knowledge",
+    params(
+        ("q" = String, Query, description = "Natural language query for semantic search"),
+        ("limit" = Option<usize>, Query, description = "Maximum results (default 10)")
+    ),
+    responses(
+        (status = 200, description = "Semantically similar knowledge chunks", body = Vec<crate::store::KnowledgeChunk>),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn semantic_search(
     State(state): State<AppState>,
     Query(q): Query<SemanticQuery>,
@@ -836,12 +1261,31 @@ struct BrowseQuery {
     offset: Option<usize>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 struct BrowseResponse {
+    /// Knowledge chunks matching the filters.
     items: Vec<crate::store::KnowledgeChunk>,
+    /// Total number of matching items (for pagination).
     total: usize,
 }
 
+/// Browse knowledge chunks with filters and pagination.
+#[utoipa::path(
+    get,
+    path = "/api/knowledge/browse",
+    tag = "knowledge",
+    params(
+        ("agent_id" = Option<String>, Query, description = "Filter by agent ID"),
+        ("role" = Option<String>, Query, description = "Filter by role"),
+        ("tag" = Option<String>, Query, description = "Filter by tag"),
+        ("limit" = Option<usize>, Query, description = "Page size (default 20)"),
+        ("offset" = Option<usize>, Query, description = "Offset for pagination (default 0)")
+    ),
+    responses(
+        (status = 200, description = "Paginated knowledge chunks", body = BrowseResponse),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn browse_knowledge(
     State(state): State<AppState>,
     Query(q): Query<BrowseQuery>,
@@ -860,6 +1304,17 @@ async fn browse_knowledge(
     Ok(Json(BrowseResponse { items, total }))
 }
 
+/// Delete a knowledge chunk by ID.
+#[utoipa::path(
+    delete,
+    path = "/api/knowledge/{id}",
+    tag = "knowledge",
+    params(("id" = String, Path, description = "Knowledge chunk ID")),
+    responses(
+        (status = 204, description = "Knowledge chunk deleted"),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn delete_knowledge(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -872,6 +1327,16 @@ async fn delete_knowledge(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+/// Get aggregate system statistics (task counts, event counts, knowledge count).
+#[utoipa::path(
+    get,
+    path = "/api/stats",
+    tag = "system",
+    responses(
+        (status = 200, description = "System statistics", body = crate::store::Stats),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn stats(
     State(state): State<AppState>,
 ) -> Result<Json<crate::store::Stats>, (StatusCode, String)> {
@@ -883,10 +1348,29 @@ async fn stats(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
+/// Health check endpoint — always returns 200 OK.
+#[utoipa::path(
+    get,
+    path = "/api/health",
+    tag = "system",
+    responses(
+        (status = 200, description = "Service is healthy", body = HealthResponse)
+    )
+)]
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status": "ok"}))
 }
 
+/// Get cluster information — nodes, resource capacity, running agents, and schedulable slots.
+#[utoipa::path(
+    get,
+    path = "/api/cluster",
+    tag = "system",
+    responses(
+        (status = 200, description = "Cluster information", body = crate::cluster::ClusterInfo),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn cluster_info(
     State(state): State<AppState>,
 ) -> Result<Json<crate::cluster::ClusterInfo>, (StatusCode, String)> {
@@ -901,6 +1385,16 @@ async fn cluster_info(
 
 // ── Resource metrics ─────────────────────────────────────────────────────────
 
+/// Get current system and per-agent resource metrics (CPU, memory).
+#[utoipa::path(
+    get,
+    path = "/api/metrics",
+    tag = "system",
+    responses(
+        (status = 200, description = "Resource metrics snapshot", body = crate::resources::MetricsSnapshot),
+        (status = 503, description = "Resource monitor not enabled or no data available yet")
+    )
+)]
 async fn metrics(
     State(state): State<AppState>,
 ) -> Result<Json<crate::resources::MetricsSnapshot>, (StatusCode, String)> {
@@ -917,6 +1411,17 @@ async fn metrics(
 
 // ── Agent kill ───────────────────────────────────────────────────────────────
 
+/// Kill an agent — fails all its active tasks and broadcasts a killed status event.
+#[utoipa::path(
+    post,
+    path = "/api/agents/{id}/kill",
+    tag = "agents",
+    params(("id" = String, Path, description = "Agent ID to kill")),
+    responses(
+        (status = 200, description = "Agent killed", body = KillAgentResponse),
+        (status = 500, description = "Internal server error")
+    )
+)]
 async fn kill_agent(
     State(state): State<AppState>,
     Path(agent_id): Path<String>,
