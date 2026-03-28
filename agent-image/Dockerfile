@@ -9,16 +9,19 @@ WORKDIR /build
 # Copy workspace root files
 COPY Cargo.toml Cargo.lock ./
 
-# Copy crate source + stubs for other workspace members so Cargo resolves
+# Copy crate sources + stubs for other workspace members so Cargo resolves
 COPY agent-runner/ agent-runner/
+COPY agent-mcp/ agent-mcp/
 COPY control-plane/Cargo.toml control-plane/Cargo.toml
 COPY embedder/Cargo.toml embedder/Cargo.toml
-RUN mkdir -p control-plane/src embedder/src \
+COPY mcp-server/Cargo.toml mcp-server/Cargo.toml
+RUN mkdir -p control-plane/src embedder/src mcp-server/src \
     && echo 'fn main() {}' > control-plane/src/main.rs \
     && echo '' > control-plane/src/lib.rs \
-    && echo 'fn main() {}' > embedder/src/main.rs
+    && echo 'fn main() {}' > embedder/src/main.rs \
+    && echo 'fn main() {}' > mcp-server/src/main.rs
 
-RUN cargo build --release -p clutter-agent-runner
+RUN cargo build --release -p clutter-agent-runner -p clutter-agent-mcp
 
 # ── Runtime image ─────────────────────────────────────────────────────────────
 FROM ubuntu:24.04
@@ -95,8 +98,14 @@ RUN gh config set git_protocol ssh --host github.com 2>/dev/null || true
 
 WORKDIR /workspace
 
-# Copy the Rust binary
+# Copy the Rust binaries
 COPY --from=builder /build/target/release/agent-runner /usr/local/bin/agent-runner
+COPY --from=builder /build/target/release/agent-mcp /usr/local/bin/agent-mcp
+
+# Configure agent-mcp as an MCP server for Claude inside the container
+RUN mkdir -p /home/agent/.claude && \
+    echo '{"mcpServers":{"k8s":{"command":"agent-mcp"}}}' > /home/agent/.claude/settings.local.json && \
+    chown -R agent:agent /home/agent/.claude
 
 USER agent
 ENTRYPOINT ["agent-runner"]
