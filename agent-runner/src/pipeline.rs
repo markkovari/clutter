@@ -162,19 +162,10 @@ async fn run_pipeline(
             config.control_plane_url,
             urlencoded(&config.task_description)
         );
-        reqwest::get(&url)
-            .await
-            .ok()
-            .and_then(|r| {
-                if r.status().is_success() {
-                    Some(r)
-                } else {
-                    None
-                }
-            })
-            .map(|r| tokio::runtime::Handle::current().block_on(r.text()))
-            .and_then(|t| t.ok())
-            .unwrap_or_else(|| "[]".to_string())
+        match reqwest::get(&url).await {
+            Ok(r) if r.status().is_success() => r.text().await.unwrap_or_else(|_| "[]".to_string()),
+            _ => "[]".to_string(),
+        }
     } else {
         "[]".to_string()
     };
