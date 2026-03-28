@@ -20,6 +20,7 @@ use crate::broadcast::{Broadcaster, WsEvent};
 use crate::resources::ResourceMonitor;
 use crate::store::EventStore;
 use crate::tasks::Task;
+use crate::validation;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -203,7 +204,13 @@ struct ConversationTurn {
 async fn ingest_conversation(
     State(state): State<AppState>,
     Json(turn): Json<ConversationTurn>,
-) -> StatusCode {
+) -> Result<StatusCode, (StatusCode, String)> {
+    validation::require_non_empty("agent_id", &turn.agent_id, 200)?;
+    validation::require_non_empty("task_id", &turn.task_id, 200)?;
+    validation::require_non_empty("role", &turn.role, 50)?;
+    validation::require_non_empty("content", &turn.content, 100_000)?;
+    validation::validate_timestamp("timestamp", &turn.timestamp)?;
+
     let _ = state.broadcaster.send(WsEvent::ConversationTurn {
         agent_id: turn.agent_id,
         task_id: turn.task_id,
@@ -211,7 +218,7 @@ async fn ingest_conversation(
         content: turn.content,
         timestamp: turn.timestamp,
     });
-    StatusCode::ACCEPTED
+    Ok(StatusCode::ACCEPTED)
 }
 
 // ── Projects ─────────────────────────────────────────────────────────────────
@@ -238,6 +245,10 @@ async fn create_project(
     State(state): State<AppState>,
     Json(body): Json<CreateProjectBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    validation::require_non_empty("name", &body.name, 200)?;
+    validation::validate_url("repo_url", &body.repo_url)?;
+    validation::validate_optional_string("description", body.description.as_deref(), 2000)?;
+
     let mut project = crate::tasks::Project::new(body.name, body.repo_url);
     project.description = body.description;
     let id = state
@@ -271,6 +282,12 @@ async fn update_project(
     Path(id): Path<String>,
     Json(body): Json<UpdateProjectBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    validation::validate_optional_string("name", body.name.as_deref(), 200)?;
+    validation::validate_optional_url("repo_url", body.repo_url.as_deref())?;
+    if let Some(serde_json::Value::String(ref s)) = body.description {
+        validation::require_non_empty("description", s, 2000)?;
+    }
+
     let desc: Option<Option<&str>> = match &body.description {
         None => None,
         Some(serde_json::Value::Null) => Some(None),
@@ -319,6 +336,8 @@ async fn create_project_task(
     Path(project_id): Path<String>,
     Json(body): Json<CreateProjectTaskBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    validation::require_non_empty("description", &body.description, 5000)?;
+
     // Look up project to get repo_url
     let project = state
         .store
@@ -388,6 +407,9 @@ async fn create_template(
     Path(project_id): Path<String>,
     Json(body): Json<CreateTemplateBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    validation::require_non_empty("name", &body.name, 200)?;
+    validation::require_non_empty("description", &body.description, 5000)?;
+
     state
         .store
         .create_template(&project_id, &body.name, &body.description)
@@ -431,6 +453,9 @@ async fn create_task(
     State(state): State<AppState>,
     Json(body): Json<CreateTaskBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    validation::require_non_empty("description", &body.description, 5000)?;
+    validation::validate_optional_url("repo_url", body.repo_url.as_deref())?;
+
     let mut task = Task::new(body.description);
     if let Some(url) = body.repo_url {
         task = task.with_repo(url);
@@ -464,6 +489,9 @@ async fn patch_task(
     Path(id): Path<String>,
     Json(body): Json<PatchTaskBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    validation::validate_optional_url("pr_url", body.pr_url.as_deref())?;
+    validation::validate_optional_string("branch_name", body.branch_name.as_deref(), 500)?;
+
     state
         .store
         .complete_task(
@@ -508,6 +536,12 @@ async fn update_task(
     Path(id): Path<String>,
     Json(body): Json<UpdateTaskBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    validation::validate_optional_string("description", body.description.as_deref(), 5000)?;
+    // Validate repo_url if it's a non-null string
+    if let Some(serde_json::Value::String(ref s)) = body.repo_url {
+        validation::validate_url("repo_url", s)?;
+    }
+
     // repo_url: None (field absent) = don't touch; Some(Value::Null) = clear; Some(Value::String) = set
     let repo_update: Option<Option<&str>> = match &body.repo_url {
         None => None,
@@ -676,6 +710,14 @@ async fn create_knowledge(
     State(state): State<AppState>,
     Json(body): Json<CreateKnowledgeBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    validation::require_non_empty("content", &body.content, 100_000)?;
+    validation::require_non_empty("source", &body.source, 500)?;
+    validation::validate_tags(body.tags.as_deref(), 20, 100)?;
+    validation::validate_optional_string("agent_id", body.agent_id.as_deref(), 200)?;
+    validation::validate_optional_string("role", body.role.as_deref(), 50)?;
+    validation::validate_optional_string("project_id", body.project_id.as_deref(), 200)?;
+    validation::validate_optional_string("task_id", body.task_id.as_deref(), 200)?;
+
     let tags: Vec<&str> = body
         .tags
         .as_deref()

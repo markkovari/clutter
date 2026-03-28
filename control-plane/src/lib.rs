@@ -13,3 +13,4 @@ pub mod scaler;
 pub mod state;
 pub mod store;
 pub mod tasks;
+pub mod validation;
