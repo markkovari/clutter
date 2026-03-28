@@ -883,8 +883,73 @@ async fn stats(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"status": "ok"}))
+/// Deep health check — verifies SurrealDB and (optionally) NATS connectivity,
+/// and reports agent pool status derived from task counts.
+async fn health(
+    State(state): State<AppState>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let mut checks = serde_json::Map::new();
+    let mut all_ok = true;
+
+    // ── SurrealDB ────────────────────────────────────────────────────────────
+    let surreal_ok = state.store.ping().await.is_ok();
+    checks.insert(
+        "surrealdb".into(),
+        serde_json::json!({ "status": if surreal_ok { "up" } else { "down" } }),
+    );
+    if !surreal_ok {
+        all_ok = false;
+    }
+
+    // ── NATS ─────────────────────────────────────────────────────────────────
+    match &state.nats_url {
+        Some(url) => {
+            let nats_ok = async_nats::connect(url).await.is_ok();
+            checks.insert(
+                "nats".into(),
+                serde_json::json!({ "status": if nats_ok { "up" } else { "down" } }),
+            );
+            if !nats_ok {
+                all_ok = false;
+            }
+        }
+        None => {
+            checks.insert(
+                "nats".into(),
+                serde_json::json!({ "status": "not_configured" }),
+            );
+        }
+    }
+
+    // ── Agent pool (derived from task counts) ────────────────────────────────
+    let pool = match state.store.get_stats().await {
+        Ok(stats) => serde_json::json!({
+            "active_agents": stats.tasks_claimed + stats.tasks_in_progress,
+            "tasks_open": stats.tasks_open,
+            "tasks_in_progress": stats.tasks_in_progress,
+            "tasks_done": stats.tasks_done,
+            "tasks_failed": stats.tasks_failed,
+        }),
+        Err(_) => {
+            all_ok = false;
+            serde_json::json!({ "error": "failed to query agent pool stats" })
+        }
+    };
+    checks.insert("agent_pool".into(), pool);
+
+    let status_code = if all_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    (
+        status_code,
+        Json(serde_json::json!({
+            "status": if all_ok { "ok" } else { "degraded" },
+            "checks": checks,
+        })),
+    )
 }
 
 async fn cluster_info(

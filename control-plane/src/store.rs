@@ -209,6 +209,18 @@ impl EventStore {
             .collect())
     }
 
+    // ── Health ─────────────────────────────────────────────────────────────────
+
+    /// Lightweight connectivity check — runs a trivial query to verify the
+    /// SurrealDB connection is alive and responsive.
+    pub async fn ping(&self) -> Result<()> {
+        self.db
+            .query("RETURN 1")
+            .await
+            .context("SurrealDB ping failed")?;
+        Ok(())
+    }
+
     // ── Stats ─────────────────────────────────────────────────────────────────
 
     /// Aggregate stats across tasks, events, and knowledge.

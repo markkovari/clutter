@@ -83,13 +83,16 @@ async fn get_json(url: &str) -> (StatusCode, Value) {
     (status, json)
 }
 
-// ── Scenario 1: Health check ──────────────────────────────────────────────────
+// ── Scenario 1: Deep health check ────────────────────────────────────────────
 //
 // Feature: Control plane liveness
-//   Scenario: Health endpoint returns ok
+//   Scenario: Health endpoint returns ok with dependency checks
 //     Given  a running control plane server
 //     When   I GET /api/health
-//     Then   the response is 200 OK with body { "status": "ok" }
+//     Then   the response is 200 OK with status "ok"
+//     And    checks.surrealdb.status is "up"
+//     And    checks.nats.status is "not_configured" (no NATS in test)
+//     And    checks.agent_pool contains task counters
 
 #[tokio::test]
 async fn scenario_health_check() {
@@ -97,6 +100,18 @@ async fn scenario_health_check() {
     let (status, body) = get_json(&format!("{base}/api/health")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
+
+    // SurrealDB should be reachable
+    assert_eq!(body["checks"]["surrealdb"]["status"], "up");
+
+    // NATS is not configured in test mode
+    assert_eq!(body["checks"]["nats"]["status"], "not_configured");
+
+    // Agent pool stats should be present with zero counts
+    let pool = &body["checks"]["agent_pool"];
+    assert_eq!(pool["active_agents"], 0);
+    assert_eq!(pool["tasks_open"], 0);
+    assert_eq!(pool["tasks_done"], 0);
 }
 
 // ── Scenario 2: Task lifecycle (create → list → seen in queue) ────────────────
