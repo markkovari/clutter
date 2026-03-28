@@ -46,6 +46,24 @@ services:
       - nats
     restart: unless-stopped
 
+  embedder:
+    build:
+      context: .
+      dockerfile: embedder/Dockerfile
+    environment:
+      NATS_URL: nats://nats:4222
+      SURREAL_URL: ws://surrealdb:8000
+      SURREAL_USER: root
+      SURREAL_PASS: root
+      EMBEDDING_BACKEND: ${EMBEDDING_BACKEND:-ollama}
+      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      - surrealdb
+      - nats
+    restart: unless-stopped
+
   agent-image:
     build:
       context: .

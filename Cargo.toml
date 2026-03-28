@@ -3,4 +3,5 @@ resolver = "2"
 members = [
     "control-plane",
     "agent-runner",
+    "embedder",
 ]
