@@ -1,11 +1,12 @@
 import { AgentCard } from "./agent-card";
 import { AgentConversation } from "./agent-conversation";
-import type { AgentStatusEvent, ConversationTurn } from "@clutter/types";
+import type { AgentStatusEvent, ConversationTurn, PipelineEvent } from "@clutter/types";
 
 interface AgentPanelProps {
   agents: string[];
   agentStatuses: Map<string, AgentStatusEvent>;
   convByAgent: Map<string, ConversationTurn[]>;
+  pipelineByAgent: Map<string, PipelineEvent[]>;
   selectedAgent: string | null;
   showConversation: boolean;
   isMobile: boolean;
@@ -18,6 +19,7 @@ export function AgentPanel({
   agents,
   agentStatuses,
   convByAgent,
+  pipelineByAgent,
   selectedAgent,
   showConversation,
   isMobile,
@@ -42,6 +44,7 @@ export function AgentPanel({
               agentId={agentId}
               status={agentStatuses.get(agentId)}
               turnCount={convByAgent.get(agentId)?.length ?? 0}
+              pipelineEvents={pipelineByAgent.get(agentId) ?? []}
               selected={selectedAgent === agentId}
               onSelect={() => onSelectAgent(selectedAgent === agentId ? null : agentId)}
               onKill={() => onKillAgent(agentId)}
