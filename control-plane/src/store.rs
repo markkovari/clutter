@@ -96,9 +96,17 @@ impl EventStore {
             "DEFINE FIELD IF NOT EXISTS source ON knowledge TYPE string",
             "DEFINE FIELD IF NOT EXISTS agent_id ON knowledge TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS role ON knowledge TYPE option<string>",
+            "DEFINE FIELD IF NOT EXISTS project_id ON knowledge TYPE option<string>",
+            "DEFINE FIELD IF NOT EXISTS task_id ON knowledge TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS tags ON knowledge TYPE array<string>",
             "DEFINE FIELD IF NOT EXISTS tags.* ON knowledge TYPE string",
             "DEFINE FIELD IF NOT EXISTS created_at ON knowledge TYPE datetime",
+            // Task templates
+            "DEFINE TABLE IF NOT EXISTS templates SCHEMAFULL",
+            "DEFINE FIELD IF NOT EXISTS project_id ON templates TYPE string",
+            "DEFINE FIELD IF NOT EXISTS name ON templates TYPE string",
+            "DEFINE FIELD IF NOT EXISTS description ON templates TYPE string",
+            "DEFINE FIELD IF NOT EXISTS created_at ON templates TYPE datetime",
         ];
 
         for stmt in &stmts {
@@ -559,7 +567,7 @@ impl EventStore {
 
     // ── Knowledge layer ───────────────────────────────────────────────────────
 
-    /// Store a knowledge chunk (plain text, no embedding for now).
+    /// Store a knowledge chunk with optional project/task context.
     pub async fn store_knowledge(
         &self,
         content: &str,
@@ -567,6 +575,8 @@ impl EventStore {
         tags: &[&str],
         agent_id: Option<&str>,
         role: Option<&str>,
+        project_id: Option<&str>,
+        task_id: Option<&str>,
     ) -> Result<()> {
         let tags_vec: Vec<String> = tags.iter().map(|s| s.to_string()).collect();
         self.db
@@ -576,6 +586,8 @@ impl EventStore {
                     source = $source,
                     agent_id = $agent_id,
                     role = $role,
+                    project_id = $project_id,
+                    task_id = $task_id,
                     tags = $tags,
                     created_at = time::now()",
             )
@@ -583,6 +595,8 @@ impl EventStore {
             .bind(("source", source.to_string()))
             .bind(("agent_id", agent_id.unwrap_or("").to_string()))
             .bind(("role", role.unwrap_or("system").to_string()))
+            .bind(("project_id", project_id.unwrap_or("").to_string()))
+            .bind(("task_id", task_id.unwrap_or("").to_string()))
             .bind(("tags", tags_vec))
             .await
             .context("Failed to store knowledge")?;
@@ -745,6 +759,97 @@ impl EventStore {
             .context("Failed to delete knowledge")?;
         Ok(())
     }
+
+    // ── Project stats ────────────────────────────────────────────────────────
+
+    /// Get aggregated stats for a project.
+    pub async fn get_project_stats(&self, project_id: &str) -> Result<ProjectStats> {
+        let tasks = self.list_project_tasks(project_id).await?;
+        let done = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Done)
+            .count() as u32;
+        let failed = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Failed)
+            .count() as u32;
+        let open = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Open)
+            .count() as u32;
+        let active = tasks
+            .iter()
+            .filter(|t| matches!(t.status, TaskStatus::Claimed | TaskStatus::InProgress))
+            .count() as u32;
+
+        // Count knowledge linked to this project
+        let (knowledge, _) = self
+            .list_knowledge_filtered(None, None, None, 0, 0)
+            .await
+            .unwrap_or_default();
+        // Filter by project_id in Rust since we added the field
+        let knowledge_count = knowledge
+            .iter()
+            .filter(|k| k.project_id.as_deref() == Some(project_id))
+            .count() as u32;
+
+        Ok(ProjectStats {
+            tasks_total: tasks.len() as u32,
+            tasks_open: open,
+            tasks_active: active,
+            tasks_done: done,
+            tasks_failed: failed,
+            knowledge_count,
+        })
+    }
+
+    // ── Task templates ───────────────────────────────────────────────────────
+
+    pub async fn list_templates(&self, project_id: &str) -> Result<Vec<TaskTemplate>> {
+        let fetch_limit = 100usize;
+        let mut result = self
+            .db
+            .query("SELECT * FROM templates ORDER BY created_at DESC LIMIT $limit")
+            .bind(("limit", fetch_limit))
+            .await
+            .context("Failed to list templates")?;
+        let all: Vec<TaskTemplate> = result.take(0).unwrap_or_default();
+        Ok(all
+            .into_iter()
+            .filter(|t| t.project_id == project_id)
+            .collect())
+    }
+
+    pub async fn create_template(
+        &self,
+        project_id: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<()> {
+        self.db
+            .query(
+                "CREATE templates SET
+                    project_id = $project_id,
+                    name = $name,
+                    description = $description,
+                    created_at = time::now()",
+            )
+            .bind(("project_id", project_id.to_string()))
+            .bind(("name", name.to_string()))
+            .bind(("description", description.to_string()))
+            .await
+            .context("Failed to create template")?;
+        Ok(())
+    }
+
+    pub async fn delete_template(&self, id: &str) -> Result<()> {
+        self.db
+            .query("DELETE $id")
+            .bind(("id", surrealdb::sql::Thing::from(("templates", id))))
+            .await
+            .context("Failed to delete template")?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -757,7 +862,31 @@ pub struct KnowledgeChunk {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
     pub tags: Vec<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectStats {
+    pub tasks_total: u32,
+    pub tasks_open: u32,
+    pub tasks_active: u32,
+    pub tasks_done: u32,
+    pub tasks_failed: u32,
+    pub knowledge_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskTemplate {
+    #[serde(default)]
+    pub id: Option<surrealdb::sql::Thing>,
+    pub project_id: String,
+    pub name: String,
+    pub description: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -946,6 +1075,8 @@ mod tests {
                 &["ngrx", "angular"],
                 Some("agent-1"),
                 Some("assistant"),
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -956,6 +1087,8 @@ mod tests {
                 &["angular"],
                 Some("agent-2"),
                 Some("assistant"),
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -976,6 +1109,8 @@ mod tests {
                 &["auth", "security"],
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -984,6 +1119,8 @@ mod tests {
                 "Helm deploy requires --wait",
                 "task-deploy",
                 &["deployment"],
+                None,
+                None,
                 None,
                 None,
             )

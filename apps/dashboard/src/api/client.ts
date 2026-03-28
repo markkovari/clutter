@@ -1,4 +1,4 @@
-import type { Task, Project, PipelineEvent, KnowledgeChunk, ClusterInfo } from "@clutter/types";
+import type { Task, Project, PipelineEvent, KnowledgeChunk, ClusterInfo, ProjectStats, TaskTemplate } from "@clutter/types";
 
 const BASE = "";
 
@@ -32,6 +32,15 @@ export const api = {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ description }),
       }),
+    stats: (id: string) => json<ProjectStats>(`/api/projects/${id}/stats`),
+    templates: (id: string) => json<TaskTemplate[]>(`/api/projects/${id}/templates`),
+    createTemplate: (projectId: string, name: string, description: string) =>
+      json<void>(`/api/projects/${projectId}/templates`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, description }),
+      }),
+    deleteTemplate: (id: string) => fetch(`${BASE}/api/templates/${id}`, { method: "DELETE" }),
   },
   tasks: {
     list: () => json<Task[]>("/api/tasks"),

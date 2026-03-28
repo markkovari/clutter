@@ -5,6 +5,8 @@ import { STATUS_GROUPS } from "@clutter/types";
 import type { Task } from "@clutter/types";
 import { useProjectTasks, useAddProjectTask, useCollapsibleGroups } from "@/hooks/use-projects";
 import { TaskCard } from "@/features/tasks/task-card";
+import { TemplatePicker } from "@/features/tasks/template-picker";
+import { ProjectStatsBar } from "./project-stats-bar";
 
 interface ProjectTasksProps {
   projectId: string;
@@ -33,23 +35,15 @@ export function ProjectTasks({ projectId, selectedTaskId, onOpenTask }: ProjectT
     });
   }
 
-  const counts = {
-    open: tasks.filter((t) => t.status === "open").length,
-    active: tasks.filter((t) => ["claimed", "in_progress"].includes(t.status)).length,
-    done: tasks.filter((t) => t.status === "done").length,
-    failed: tasks.filter((t) => t.status === "failed").length,
-  };
-
   return (
     <div>
-      {/* Counts bar */}
-      <div className="flex gap-4 mb-4 text-sm">
-        <span className="text-muted-foreground">{counts.open} open</span>
-        <span className="text-warning">{counts.active} active</span>
-        <span className="text-success">{counts.done} done</span>
-        <span className="text-destructive">{counts.failed} failed</span>
-        <span className="text-muted-foreground ml-auto">{tasks.length} total</span>
+      {/* Project stats */}
+      <div className="mb-4">
+        <ProjectStatsBar projectId={projectId} />
       </div>
+
+      {/* Template picker */}
+      <TemplatePicker projectId={projectId} onSelect={(desc) => setNewTaskDesc(desc)} />
 
       {/* Add task form */}
       <form onSubmit={handleSubmit} className="flex gap-2 mb-4">

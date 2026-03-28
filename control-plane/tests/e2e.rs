@@ -736,6 +736,8 @@ async fn scenario_knowledge_limit_respected() {
                 &["auth"],
                 Some("agent-1"),
                 Some("assistant"),
+                None,
+                None,
             )
             .await
             .unwrap();
