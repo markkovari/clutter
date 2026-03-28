@@ -400,6 +400,12 @@ impl EventStore {
         Ok(tasks)
     }
 
+    /// Count open tasks in the queue (for auto-scaling decisions).
+    pub async fn count_open_tasks(&self) -> Result<usize> {
+        let tasks = self.list_tasks(Some(&TaskStatus::Open)).await?;
+        Ok(tasks.len())
+    }
+
     /// Atomically claim the oldest open task for an agent.
     ///
     /// Two-step: find the oldest open task ID, then UPDATE that specific record
