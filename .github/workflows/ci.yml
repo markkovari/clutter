@@ -77,6 +77,9 @@ jobs:
           - name: dashboard
             context: .
             file: apps/dashboard/Dockerfile
+          - name: embedder
+            context: .
+            file: embedder/Dockerfile
           - name: agent-image
             context: .
             file: agent-image/Dockerfile
