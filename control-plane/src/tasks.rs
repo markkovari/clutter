@@ -83,6 +83,7 @@ pub enum TaskStatus {
     InProgress,
     Done,
     Failed,
+    Cancelled,
 }
 
 impl std::fmt::Display for TaskStatus {
@@ -93,6 +94,7 @@ impl std::fmt::Display for TaskStatus {
             TaskStatus::InProgress => write!(f, "in_progress"),
             TaskStatus::Done => write!(f, "done"),
             TaskStatus::Failed => write!(f, "failed"),
+            TaskStatus::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -146,6 +148,7 @@ mod tests {
         assert_eq!(TaskStatus::Open.to_string(), "open");
         assert_eq!(TaskStatus::InProgress.to_string(), "in_progress");
         assert_eq!(TaskStatus::Done.to_string(), "done");
+        assert_eq!(TaskStatus::Cancelled.to_string(), "cancelled");
     }
 
     #[test]

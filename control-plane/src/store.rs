@@ -219,6 +219,7 @@ impl EventStore {
         let mut in_progress = 0u32;
         let mut done = 0u32;
         let mut failed = 0u32;
+        let mut cancelled = 0u32;
         for t in &tasks {
             match t.status {
                 TaskStatus::Open => open += 1,
@@ -226,6 +227,7 @@ impl EventStore {
                 TaskStatus::InProgress => in_progress += 1,
                 TaskStatus::Done => done += 1,
                 TaskStatus::Failed => failed += 1,
+                TaskStatus::Cancelled => cancelled += 1,
             }
         }
         let events_total = self
@@ -251,6 +253,7 @@ impl EventStore {
             tasks_in_progress: in_progress,
             tasks_done: done,
             tasks_failed: failed,
+            tasks_cancelled: cancelled,
             events_total,
             failures_24h,
             knowledge_total,
@@ -574,6 +577,17 @@ impl EventStore {
         Ok(())
     }
 
+    /// Mark a running/claimed task as cancelled.
+    pub async fn cancel_task(&self, task_id: &str, reason: &str) -> Result<()> {
+        let reason_escaped = reason.replace('\'', "\\'");
+        let q = format!(
+            "UPDATE tasks SET status = 'cancelled', result = '{reason_escaped}', updated_at = time::now() \
+             WHERE meta::id(id) = '{task_id}' AND (status = 'in_progress' OR status = 'claimed')"
+        );
+        self.db.query(q).await.context("Failed to cancel task")?;
+        Ok(())
+    }
+
     // ── Knowledge layer ───────────────────────────────────────────────────────
 
     /// Store a knowledge chunk with optional project/task context.
@@ -782,6 +796,10 @@ impl EventStore {
             .iter()
             .filter(|t| t.status == TaskStatus::Failed)
             .count() as u32;
+        let cancelled = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Cancelled)
+            .count() as u32;
         let open = tasks
             .iter()
             .filter(|t| t.status == TaskStatus::Open)
@@ -808,6 +826,7 @@ impl EventStore {
             tasks_active: active,
             tasks_done: done,
             tasks_failed: failed,
+            tasks_cancelled: cancelled,
             knowledge_count,
         })
     }
@@ -886,6 +905,7 @@ pub struct ProjectStats {
     pub tasks_active: u32,
     pub tasks_done: u32,
     pub tasks_failed: u32,
+    pub tasks_cancelled: u32,
     pub knowledge_count: u32,
 }
 
@@ -907,6 +927,7 @@ pub struct Stats {
     pub tasks_in_progress: u32,
     pub tasks_done: u32,
     pub tasks_failed: u32,
+    pub tasks_cancelled: u32,
     pub events_total: u32,
     pub failures_24h: u32,
     pub knowledge_total: u32,

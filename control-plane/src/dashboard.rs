@@ -91,6 +91,7 @@ pub fn build_router_full(
                 .put(update_task)
                 .delete(delete_task),
         )
+        .route("/api/tasks/:id/cancel", post(cancel_task))
         .route("/api/tasks/:id/requeue", post(requeue_task))
         .route("/api/tasks/:id/heartbeat", post(heartbeat_task))
         .route("/api/tasks/:id/events", get(list_task_events))
@@ -575,6 +576,73 @@ async fn requeue_task(
     }
 
     Ok(StatusCode::OK)
+}
+
+async fn cancel_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Verify the task exists and is in a cancellable state
+    let task = state
+        .store
+        .get_task(&id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or((StatusCode::NOT_FOUND, format!("Task {id} not found")))?;
+
+    if !matches!(
+        task.status,
+        crate::tasks::TaskStatus::Claimed | crate::tasks::TaskStatus::InProgress
+    ) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("Task {id} is not running (status: {})", task.status),
+        ));
+    }
+
+    let agent_id = task.claimed_by.clone();
+
+    // Mark the task as cancelled in the store
+    state
+        .store
+        .cancel_task(&id, "Cancelled via API")
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Broadcast the cancellation over WebSocket
+    let _ = state.broadcaster.send(WsEvent::TaskUpdate {
+        task_id: id.clone(),
+        status: "cancelled".into(),
+        pr_url: None,
+        branch_name: None,
+    });
+
+    // If the task was claimed by an agent, publish a NATS cancel signal
+    // so the agent-runner can stop the container.
+    if let (Some(ref nurl), Some(ref agent)) = (&state.nats_url, &agent_id) {
+        let nurl = nurl.clone();
+        let task_id = id.clone();
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            if let Ok(client) = async_nats::connect(&nurl).await {
+                let payload = serde_json::json!({
+                    "task_id": task_id,
+                    "agent_id": agent,
+                })
+                .to_string();
+                let _ = client
+                    .publish("tasks.cancel", payload.into())
+                    .await;
+            }
+        });
+    }
+
+    info!(task_id = %id, agent = ?agent_id, "Task cancelled via API");
+    Ok(Json(serde_json::json!({
+        "task_id": id,
+        "status": "cancelled",
+        "agent_id": agent_id,
+    })))
 }
 
 async fn heartbeat_task(

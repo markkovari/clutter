@@ -1207,3 +1207,99 @@ async fn scenario_task_tracks_attempts() {
     assert_eq!(claimed.attempts, 1, "first claim should set attempts=1");
     assert_eq!(claimed.max_attempts, 3);
 }
+
+// ── Scenario: Cancel a running task via API ─────────────────────────────────
+//
+// Feature: Task cancellation
+//   Scenario: POST /api/tasks/:id/cancel marks a claimed task as cancelled
+//     Given  a task that has been claimed by an agent
+//     When   I POST /api/tasks/:id/cancel
+//     Then   the response is 200 with status "cancelled"
+//     And    the task status is "cancelled" when fetched
+
+#[tokio::test]
+async fn scenario_cancel_running_task() {
+    let (store, _dir) = EventStore::connect_temp().await.unwrap();
+    let store = Arc::new(store);
+    let broadcaster = new_broadcaster();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind port");
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+
+    let store2 = store.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, dashboard::build_router(store2, broadcaster))
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Create and claim a task
+    let task = clutter_control_plane::tasks::Task::new("cancellable task");
+    let id = store.create_task(&task).await.unwrap();
+    let _claimed = store.claim_task("agent-cancel").await.unwrap().unwrap();
+
+    // Cancel it via the API
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/api/tasks/{id}/cancel"))
+        .send()
+        .await
+        .expect("cancel request");
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["status"], "cancelled");
+    assert_eq!(body["task_id"], id);
+
+    // Verify task is now cancelled
+    let (status, task_json) = get_json(&format!("{base}/api/tasks/{id}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(task_json["status"], "cancelled");
+    assert_eq!(task_json["result"], "Cancelled via API");
+}
+
+// ── Scenario: Cannot cancel an open task ────────────────────────────────────
+//
+// Feature: Task cancellation
+//   Scenario: Cancelling a non-running task returns 409 Conflict
+//     Given  a task with status "open"
+//     When   I POST /api/tasks/:id/cancel
+//     Then   the response is 409
+
+#[tokio::test]
+async fn scenario_cancel_open_task_fails() {
+    let (base, _, _dir) = start_server().await;
+
+    // Create an open task
+    let (_, body) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "not yet claimed" }),
+    )
+    .await;
+    let id = body["id"].as_str().unwrap();
+
+    // Try to cancel — should fail with 409
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/api/tasks/{id}/cancel"))
+        .send()
+        .await
+        .expect("cancel request");
+    assert_eq!(resp.status(), 409);
+}
+
+// ── Scenario: Cancel a non-existent task returns 404 ────────────────────────
+
+#[tokio::test]
+async fn scenario_cancel_missing_task_404() {
+    let (base, _, _dir) = start_server().await;
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{base}/api/tasks/nonexistent/cancel"))
+        .send()
+        .await
+        .expect("cancel request");
+    assert_eq!(resp.status(), 404);
+}
