@@ -461,7 +461,7 @@ async fn scalable_agent_worker(
                     .await;
 
                 if task.attempts < task.max_attempts {
-                    let _ = store.requeue_task(&task_id).await;
+                    let _ = store.requeue_task_with_backoff(&task_id, Some(task.attempts)).await;
                     let _ = broadcaster.send(crate::broadcast::WsEvent::TaskUpdate {
                         task_id: task_id.clone(),
                         status: "open".to_string(),

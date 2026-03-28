@@ -18,6 +18,7 @@ export interface Task {
   branch_name: string | null;
   pr_url: string | null;
   max_turns: number;
+  retry_after: string | null;
   created_at: string;
   updated_at: string;
 }

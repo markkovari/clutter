@@ -1287,15 +1287,17 @@ async fn agent_worker(
                     })
                     .await;
 
-                // Auto-retry: if we haven't exhausted max_attempts, requeue
+                // Auto-retry: if we haven't exhausted max_attempts, requeue with backoff
                 let can_retry = task.attempts < task.max_attempts;
                 if can_retry {
+                    let retry_after = Task::backoff_until(task.attempts);
                     warn!(
                         agent = %agent_id, task = %task_id,
                         attempt = task.attempts, max = task.max_attempts,
-                        "Requeuing task for retry"
+                        %retry_after,
+                        "Requeuing task for retry with backoff"
                     );
-                    let _ = store.requeue_task(&task_id).await;
+                    let _ = store.requeue_task_with_backoff(&task_id, Some(task.attempts)).await;
                     let _ = broadcaster.send(crate::broadcast::WsEvent::TaskUpdate {
                         task_id: task_id.clone(),
                         status: "open".to_string(),

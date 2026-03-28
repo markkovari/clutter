@@ -90,6 +90,7 @@ impl EventStore {
             "DEFINE FIELD IF NOT EXISTS attempts ON tasks TYPE int DEFAULT 0",
             "DEFINE FIELD IF NOT EXISTS max_attempts ON tasks TYPE int DEFAULT 3",
             "DEFINE FIELD IF NOT EXISTS max_turns ON tasks TYPE int DEFAULT 0",
+            "DEFINE FIELD IF NOT EXISTS retry_after ON tasks TYPE option<datetime>",
             "DEFINE FIELD IF NOT EXISTS created_at ON tasks TYPE datetime",
             "DEFINE FIELD IF NOT EXISTS updated_at ON tasks TYPE datetime",
             "DEFINE TABLE IF NOT EXISTS knowledge SCHEMAFULL",
@@ -365,6 +366,7 @@ impl EventStore {
                 attempts = 0,
                 max_attempts = {max_attempts},
                 max_turns = {max_turns},
+                retry_after = NONE,
                 created_at = time::now(),
                 updated_at = time::now()",
             max_attempts = task.max_attempts,
@@ -382,7 +384,7 @@ impl EventStore {
             self.db
                 .query(
                     "SELECT meta::id(id) AS id, description, repo_url, project_id, status, claimed_by, result,
-                            branch_name, pr_url, attempts, max_attempts, max_turns, created_at, updated_at
+                            branch_name, pr_url, attempts, max_attempts, max_turns, retry_after, created_at, updated_at
                      FROM tasks WHERE status = $status ORDER BY created_at ASC",
                 )
                 .bind(("status", s.to_string()))
@@ -392,7 +394,7 @@ impl EventStore {
             self.db
                 .query(
                     "SELECT meta::id(id) AS id, description, repo_url, project_id, status, claimed_by, result,
-                            branch_name, pr_url, attempts, max_attempts, max_turns, created_at, updated_at
+                            branch_name, pr_url, attempts, max_attempts, max_turns, retry_after, created_at, updated_at
                      FROM tasks ORDER BY created_at ASC",
                 )
                 .await
@@ -403,10 +405,11 @@ impl EventStore {
         Ok(tasks)
     }
 
-    /// Count open tasks in the queue (for auto-scaling decisions).
+    /// Count open tasks in the queue that are actually claimable now
+    /// (i.e. past their retry_after backoff window). Used for auto-scaling decisions.
     pub async fn count_open_tasks(&self) -> Result<usize> {
         let tasks = self.list_tasks(Some(&TaskStatus::Open)).await?;
-        Ok(tasks.len())
+        Ok(tasks.iter().filter(|t| t.is_claimable()).count())
     }
 
     /// Atomically claim the oldest open task for an agent.
@@ -416,13 +419,13 @@ impl EventStore {
     /// record, so if another agent races and claims first the UPDATE will match
     /// 0 rows and we return None.
     pub async fn claim_task(&self, agent_id: &str) -> Result<Option<Task>> {
-        // Step 1: find the oldest open task ID.
+        // Step 1: find the oldest open task ID that has passed its retry_after window.
         // Reuse list_tasks which is already proven to work, then filter in Rust.
         let open_tasks = self
             .list_tasks(Some(&TaskStatus::Open))
             .await
             .context("Failed to find open task")?;
-        let task_id = match open_tasks.into_iter().next().and_then(|t| t.id) {
+        let task_id = match open_tasks.into_iter().find(|t| t.is_claimable()).and_then(|t| t.id) {
             Some(id) => id,
             None => return Ok(None),
         };
@@ -516,10 +519,29 @@ impl EventStore {
     }
 
     /// Reset a done/failed task back to open so it can be picked up again.
+    /// If this is an automatic retry, pass the current attempt count to apply
+    /// exponential backoff (1 min, 5 min, 15 min). Manual requeues pass `None`
+    /// to make the task immediately claimable.
     pub async fn requeue_task(&self, task_id: &str) -> Result<()> {
+        self.requeue_task_with_backoff(task_id, None).await
+    }
+
+    /// Requeue with optional exponential backoff based on attempt count.
+    pub async fn requeue_task_with_backoff(
+        &self,
+        task_id: &str,
+        attempts: Option<u32>,
+    ) -> Result<()> {
+        let retry_after_clause = match attempts {
+            Some(n) => {
+                let ra = Task::backoff_until(n);
+                format!("retry_after = '{}'", ra.to_rfc3339())
+            }
+            None => "retry_after = NONE".to_string(),
+        };
         let q = format!(
             "UPDATE tasks SET status = 'open', claimed_by = NONE, result = NONE, \
-             branch_name = NONE, pr_url = NONE, updated_at = time::now() \
+             branch_name = NONE, pr_url = NONE, {retry_after_clause}, updated_at = time::now() \
              WHERE meta::id(id) = '{task_id}'"
         );
         self.db.query(q).await.context("Failed to requeue task")?;
