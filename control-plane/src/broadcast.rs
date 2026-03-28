@@ -10,6 +10,8 @@ pub enum WsEvent {
     ConversationTurn {
         agent_id: String,
         task_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         role: String, // user | assistant | system
         content: String,
         timestamp: String,
@@ -17,6 +19,8 @@ pub enum WsEvent {
     PipelineEvent {
         agent_id: String,
         task_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         stage: String,
         status: String,
         error: Option<String>,
@@ -24,6 +28,8 @@ pub enum WsEvent {
     },
     TaskUpdate {
         task_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         status: String,
         pr_url: Option<String>,
         branch_name: Option<String>,
@@ -37,6 +43,8 @@ pub enum WsEvent {
     SystemLog {
         agent_id: String,
         task_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         /// New log lines since last poll
         lines: Vec<String>,
     },

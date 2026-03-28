@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 pub struct PipelineEvent {
     pub agent_id: String,
     pub task_id: String,
+    /// Unique request ID for tracing a request across API → NATS → agent boundaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub stage: String,
     pub status: EventStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +80,7 @@ mod tests {
         let event = PipelineEvent {
             agent_id: "agent-2".into(),
             task_id: "task-789".into(),
+            request_id: Some("req-abc123".into()),
             stage: "test.e2e".into(),
             status: EventStatus::Started,
             error: None,

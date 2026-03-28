@@ -19,7 +19,7 @@ serde_json = "1"
 clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tar = "0.4"
 futures-util = "0.3"
 async-nats = "0.38"

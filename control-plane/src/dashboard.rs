@@ -6,20 +6,67 @@ use axum::{
         Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::StatusCode,
-    response::{IntoResponse, Json},
+    http::{HeaderName, HeaderValue, Request, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Json, Response},
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::{cors::CorsLayer, services::ServeDir};
-use tracing::info;
+use tracing::{info, info_span, Instrument};
 
 use crate::broadcast::{Broadcaster, WsEvent};
 use crate::resources::ResourceMonitor;
 use crate::store::EventStore;
 use crate::tasks::Task;
+
+/// Key used to store the request ID in Axum request extensions.
+#[derive(Debug, Clone)]
+pub struct RequestId(pub String);
+
+/// Middleware that assigns a unique request ID to every incoming request.
+///
+/// The ID is:
+/// 1. Read from the `X-Request-Id` header (if the caller supplies one), or
+/// 2. Generated as a new UUID v4.
+///
+/// It is stored in request extensions (accessible via `Extension<RequestId>`)
+/// and returned to the caller in the `X-Request-Id` response header.
+async fn request_id_middleware(
+    mut req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    req.extensions_mut().insert(RequestId(id.clone()));
+
+    // Create a tracing span that carries the request_id for all downstream logs
+    let span = info_span!(
+        "request",
+        request_id = %id,
+        method = %req.method(),
+        uri = %req.uri(),
+    );
+
+    let mut response = next.run(req).instrument(span).await;
+
+    // Echo the request ID back in the response header
+    if let Ok(val) = HeaderValue::from_str(&id) {
+        response.headers_mut().insert(
+            HeaderName::from_static("x-request-id"),
+            val,
+        );
+    }
+
+    response
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -123,6 +170,7 @@ pub fn build_router_full(
         .route("/api/cluster", get(cluster_info))
         .route("/api/health", get(health))
         .nest_service("/", ServeDir::new(serve_dir))
+        .layer(middleware::from_fn(request_id_middleware))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -202,11 +250,13 @@ struct ConversationTurn {
 
 async fn ingest_conversation(
     State(state): State<AppState>,
+    req_id: Option<axum::Extension<RequestId>>,
     Json(turn): Json<ConversationTurn>,
 ) -> StatusCode {
     let _ = state.broadcaster.send(WsEvent::ConversationTurn {
         agent_id: turn.agent_id,
         task_id: turn.task_id,
+        request_id: req_id.map(|r| r.0 .0),
         role: turn.role,
         content: turn.content,
         timestamp: turn.timestamp,
@@ -316,9 +366,11 @@ struct CreateProjectTaskBody {
 
 async fn create_project_task(
     State(state): State<AppState>,
+    req_id: Option<axum::Extension<RequestId>>,
     Path(project_id): Path<String>,
     Json(body): Json<CreateProjectTaskBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let request_id = req_id.map(|r| r.0 .0);
     // Look up project to get repo_url
     let project = state
         .store
@@ -348,7 +400,11 @@ async fn create_project_task(
         });
     }
 
-    Ok(Json(serde_json::json!({"id": id})))
+    let mut resp = serde_json::json!({"id": id});
+    if let Some(rid) = request_id {
+        resp["request_id"] = serde_json::Value::String(rid);
+    }
+    Ok(Json(resp))
 }
 
 async fn project_stats(
@@ -429,8 +485,10 @@ struct CreateTaskBody {
 
 async fn create_task(
     State(state): State<AppState>,
+    req_id: Option<axum::Extension<RequestId>>,
     Json(body): Json<CreateTaskBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let request_id = req_id.map(|r| r.0 .0);
     let mut task = Task::new(body.description);
     if let Some(url) = body.repo_url {
         task = task.with_repo(url);
@@ -441,6 +499,12 @@ async fn create_task(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+    info!(
+        task_id = %id,
+        request_id = ?request_id,
+        "Task created"
+    );
+
     // Notify waiting agent workers via NATS (best-effort — ignore errors)
     if let Some(ref nurl) = state.nats_url {
         let nurl = nurl.clone();
@@ -450,7 +514,11 @@ async fn create_task(
         });
     }
 
-    Ok(Json(serde_json::json!({"id": id})))
+    let mut resp = serde_json::json!({"id": id});
+    if let Some(rid) = request_id {
+        resp["request_id"] = serde_json::Value::String(rid);
+    }
+    Ok(Json(resp))
 }
 
 #[derive(Deserialize)]
@@ -461,9 +529,13 @@ struct PatchTaskBody {
 
 async fn patch_task(
     State(state): State<AppState>,
+    req_id: Option<axum::Extension<RequestId>>,
     Path(id): Path<String>,
     Json(body): Json<PatchTaskBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    let request_id = req_id.map(|r| r.0 .0);
+    info!(task_id = %id, request_id = ?request_id, "Task patched (done)");
+
     state
         .store
         .complete_task(
@@ -477,6 +549,7 @@ async fn patch_task(
 
     let _ = state.broadcaster.send(WsEvent::TaskUpdate {
         task_id: id,
+        request_id,
         status: "done".into(),
         pr_url: body.pr_url,
         branch_name: body.branch_name,
@@ -523,6 +596,7 @@ async fn update_task(
 
     let _ = state.broadcaster.send(WsEvent::TaskUpdate {
         task_id: id,
+        request_id: None,
         status: "updated".into(),
         pr_url: None,
         branch_name: None,
@@ -542,6 +616,7 @@ async fn delete_task(
 
     let _ = state.broadcaster.send(WsEvent::TaskUpdate {
         task_id: id,
+        request_id: None,
         status: "deleted".into(),
         pr_url: None,
         branch_name: None,
@@ -561,6 +636,7 @@ async fn requeue_task(
 
     let _ = state.broadcaster.send(WsEvent::TaskUpdate {
         task_id: id.clone(),
+        request_id: None,
         status: "open".into(),
         pr_url: None,
         branch_name: None,
@@ -944,6 +1020,7 @@ async fn kill_agent(
 
                 let _ = state.broadcaster.send(WsEvent::TaskUpdate {
                     task_id: id.clone(),
+                    request_id: None,
                     status: "failed".into(),
                     pr_url: None,
                     branch_name: None,
