@@ -56,6 +56,9 @@ pub struct Task {
         deserialize_with = "deser_u32_or_null_3"
     )]
     pub max_attempts: u32,
+    /// Max Claude turns for this task (0 = use global default of 30).
+    #[serde(default, deserialize_with = "deser_u32_or_null")]
+    pub max_turns: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -109,6 +112,7 @@ impl Task {
             pr_url: None,
             attempts: 0,
             max_attempts: 3,
+            max_turns: 0,
             created_at: now,
             updated_at: now,
         }

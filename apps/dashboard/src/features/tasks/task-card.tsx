@@ -1,4 +1,4 @@
-import { ExternalLink } from "lucide-react";
+import { ExternalLink, Zap } from "lucide-react";
 import { Card, CardContent, StatusBadge, cn } from "@clutter/ui";
 import type { Task } from "@clutter/types";
 
@@ -20,9 +20,16 @@ export function TaskCard({ task, selected, onClick }: TaskCardProps) {
       <CardContent className="p-3 md:p-4">
         <div className="flex justify-between items-center mb-1">
           <StatusBadge status={task.status} />
-          {task.claimed_by && (
-            <span className="text-xs text-muted-foreground">{task.claimed_by}</span>
-          )}
+          <div className="flex items-center gap-2">
+            {task.max_turns > 0 && (
+              <span className="inline-flex items-center gap-0.5 text-xs text-warning">
+                <Zap className="w-3 h-3" />{task.max_turns} turns
+              </span>
+            )}
+            {task.claimed_by && (
+              <span className="text-xs text-muted-foreground">{task.claimed_by}</span>
+            )}
+          </div>
         </div>
         <p className="text-sm md:text-base font-medium break-words">{task.description}</p>
         {task.repo_url && (

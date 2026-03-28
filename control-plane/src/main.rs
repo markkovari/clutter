@@ -223,10 +223,6 @@ enum Commands {
         /// Unique instance ID for multi-instance deployments (defaults to hostname)
         #[arg(long, env = "INSTANCE_ID")]
         instance_id: Option<String>,
-
-        /// Maximum wall-clock minutes per task before the agent is killed (0 = unlimited)
-        #[arg(long, default_value = "15", env = "TASK_FUEL_MINS")]
-        task_fuel_mins: u64,
     },
 
     /// Phase 3: Query the knowledge layer
@@ -584,7 +580,6 @@ async fn main() -> Result<()> {
             backend,
             task_timeout_mins,
             instance_id,
-            task_fuel_mins,
         } => {
             // Resolve instance ID (defaults to hostname)
             let instance_id = instance_id.unwrap_or_else(|| {
@@ -748,7 +743,6 @@ async fn main() -> Result<()> {
                     max_cpu_pct,
                     poll_interval: Duration::from_secs(10),
                     instance_id: instance_id.clone(),
-                    task_fuel_mins,
                 };
 
                 let pool = scaler::AgentPool::new(

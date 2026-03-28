@@ -89,6 +89,7 @@ impl EventStore {
             "DEFINE FIELD IF NOT EXISTS pr_url ON tasks TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS attempts ON tasks TYPE int DEFAULT 0",
             "DEFINE FIELD IF NOT EXISTS max_attempts ON tasks TYPE int DEFAULT 3",
+            "DEFINE FIELD IF NOT EXISTS max_turns ON tasks TYPE int DEFAULT 0",
             "DEFINE FIELD IF NOT EXISTS created_at ON tasks TYPE datetime",
             "DEFINE FIELD IF NOT EXISTS updated_at ON tasks TYPE datetime",
             "DEFINE TABLE IF NOT EXISTS knowledge SCHEMAFULL",
@@ -363,9 +364,11 @@ impl EventStore {
                 pr_url = NONE,
                 attempts = 0,
                 max_attempts = {max_attempts},
+                max_turns = {max_turns},
                 created_at = time::now(),
                 updated_at = time::now()",
             max_attempts = task.max_attempts,
+            max_turns = task.max_turns,
         );
         self.db.query(&q).await.context("Failed to create task")?;
         Ok(task_id)
@@ -379,7 +382,7 @@ impl EventStore {
             self.db
                 .query(
                     "SELECT meta::id(id) AS id, description, repo_url, project_id, status, claimed_by, result,
-                            branch_name, pr_url, attempts, max_attempts, created_at, updated_at
+                            branch_name, pr_url, attempts, max_attempts, max_turns, created_at, updated_at
                      FROM tasks WHERE status = $status ORDER BY created_at ASC",
                 )
                 .bind(("status", s.to_string()))
@@ -389,7 +392,7 @@ impl EventStore {
             self.db
                 .query(
                     "SELECT meta::id(id) AS id, description, repo_url, project_id, status, claimed_by, result,
-                            branch_name, pr_url, attempts, max_attempts, created_at, updated_at
+                            branch_name, pr_url, attempts, max_attempts, max_turns, created_at, updated_at
                      FROM tasks ORDER BY created_at ASC",
                 )
                 .await

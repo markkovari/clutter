@@ -32,7 +32,6 @@ pub struct ScalerConfig {
     pub max_cpu_pct: u64,
     pub poll_interval: Duration,
     pub instance_id: String,
-    pub task_fuel_mins: u64,
 }
 
 /// Tracks a running agent worker.
@@ -330,6 +329,10 @@ async fn scalable_agent_worker(
         if !config.control_plane_url.is_empty() {
             env_extra.push(format!("CONTROL_PLANE_URL={docker_cp_url}"));
         }
+        // Pass per-task max_turns (0 = agent-runner uses its default of 30)
+        if task.max_turns > 0 {
+            env_extra.push(format!("MAX_TURNS={}", task.max_turns));
+        }
         if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
             if !key.is_empty() {
                 env_extra.push(format!("ANTHROPIC_API_KEY={key}"));
@@ -385,26 +388,12 @@ async fn scalable_agent_worker(
             .await
             {
                 Ok(container) => {
-                    // Fuel system: kill container if it exceeds task_fuel_mins
-                    let result = if config.task_fuel_mins > 0 {
-                        let fuel = Duration::from_secs(config.task_fuel_mins * 60);
-                        tokio::select! {
-                            exit = container.wait_for_exit() => {
-                                let code = exit.unwrap_or(1);
-                                if code == 0 { Ok(()) } else { Err(anyhow::anyhow!("Container exited with code {code}")) }
-                            }
-                            _ = tokio::time::sleep(fuel) => {
-                                warn!(agent = %agent_id, task = %task_id, fuel_mins = config.task_fuel_mins, "Task ran out of fuel — killing");
-                                Err(anyhow::anyhow!("Task exceeded fuel limit ({} min)", config.task_fuel_mins))
-                            }
-                        }
+                    // Turns are the fuel — enforced by agent-runner's --max-turns
+                    let code = container.wait_for_exit().await.unwrap_or(1);
+                    let result = if code == 0 {
+                        Ok(())
                     } else {
-                        let code = container.wait_for_exit().await.unwrap_or(1);
-                        if code == 0 {
-                            Ok(())
-                        } else {
-                            Err(anyhow::anyhow!("Container exited with code {code}"))
-                        }
+                        Err(anyhow::anyhow!("Container exited with code {code}"))
                     };
                     let _ = container.cleanup().await;
                     result
