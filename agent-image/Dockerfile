@@ -96,9 +96,5 @@ WORKDIR /workspace
 # Copy the Rust binary
 COPY --from=builder /build/target/release/agent-runner /usr/local/bin/agent-runner
 
-# Keep bash script as fallback
-COPY agent-image/agent-runner.sh /usr/local/bin/agent-runner-sh
-RUN chmod +x /usr/local/bin/agent-runner-sh
-
 USER agent
 ENTRYPOINT ["agent-runner"]

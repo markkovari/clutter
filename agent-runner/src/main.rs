@@ -1,3 +1,4 @@
+mod cmd;
 mod nats_client;
 mod pipeline;
 mod state;
