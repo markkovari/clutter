@@ -21,6 +21,47 @@ use crate::resources::ResourceMonitor;
 use crate::store::EventStore;
 use crate::tasks::Task;
 
+// ── API Error type ──────────────────────────────────────────────────────────
+
+/// Structured API error with proper HTTP status codes.
+#[derive(Debug)]
+struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn bad_request(msg: impl Into<String>) -> Self {
+        Self { status: StatusCode::BAD_REQUEST, message: msg.into() }
+    }
+
+    fn not_found(resource: &str, id: &str) -> Self {
+        Self { status: StatusCode::NOT_FOUND, message: format!("{resource} '{id}' not found") }
+    }
+
+    fn conflict(msg: impl Into<String>) -> Self {
+        Self { status: StatusCode::CONFLICT, message: msg.into() }
+    }
+
+    fn internal(err: anyhow::Error) -> Self {
+        Self { status: StatusCode::INTERNAL_SERVER_ERROR, message: err.to_string() }
+    }
+
+    fn service_unavailable(msg: impl Into<String>) -> Self {
+        Self { status: StatusCode::SERVICE_UNAVAILABLE, message: msg.into() }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> axum::response::Response {
+        let body = serde_json::json!({
+            "error": self.message,
+            "status": self.status.as_u16(),
+        });
+        (self.status, Json(body)).into_response()
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<EventStore>,
@@ -218,13 +259,13 @@ async fn ingest_conversation(
 
 async fn list_projects(
     State(state): State<AppState>,
-) -> Result<Json<Vec<crate::tasks::Project>>, (StatusCode, String)> {
+) -> Result<Json<Vec<crate::tasks::Project>>, ApiError> {
     state
         .store
         .list_projects()
         .await
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 #[derive(Deserialize)]
@@ -237,25 +278,31 @@ struct CreateProjectBody {
 async fn create_project(
     State(state): State<AppState>,
     Json(body): Json<CreateProjectBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.name.trim().is_empty() {
+        return Err(ApiError::bad_request("Project name cannot be empty"));
+    }
+    if body.repo_url.trim().is_empty() {
+        return Err(ApiError::bad_request("Project repo_url cannot be empty"));
+    }
     let mut project = crate::tasks::Project::new(body.name, body.repo_url);
     project.description = body.description;
     let id = state
         .store
         .create_project(&project)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(ApiError::internal)?;
     Ok(Json(serde_json::json!({"id": id})))
 }
 
 async fn get_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<crate::tasks::Project>, (StatusCode, String)> {
+) -> Result<Json<crate::tasks::Project>, ApiError> {
     match state.store.get_project(&id).await {
         Ok(Some(p)) => Ok(Json(p)),
-        Ok(None) => Err((StatusCode::NOT_FOUND, format!("Project {id} not found"))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        Ok(None) => Err(ApiError::not_found("Project", &id)),
+        Err(e) => Err(ApiError::internal(e)),
     }
 }
 
@@ -270,7 +317,26 @@ async fn update_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<UpdateProjectBody>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, ApiError> {
+    // Verify project exists
+    state
+        .store
+        .get_project(&id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Project", &id))?;
+
+    if let Some(ref name) = body.name {
+        if name.trim().is_empty() {
+            return Err(ApiError::bad_request("Project name cannot be empty"));
+        }
+    }
+    if let Some(ref url) = body.repo_url {
+        if url.trim().is_empty() {
+            return Err(ApiError::bad_request("Project repo_url cannot be empty"));
+        }
+    }
+
     let desc: Option<Option<&str>> = match &body.description {
         None => None,
         Some(serde_json::Value::Null) => Some(None),
@@ -281,32 +347,48 @@ async fn update_project(
         .store
         .update_project(&id, body.name.as_deref(), body.repo_url.as_deref(), desc)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(ApiError::internal)?;
     Ok(StatusCode::OK)
 }
 
 async fn delete_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, ApiError> {
+    // Verify project exists
+    state
+        .store
+        .get_project(&id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Project", &id))?;
+
     state
         .store
         .delete_project(&id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(ApiError::internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_project_tasks(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> Result<Json<Vec<Task>>, (StatusCode, String)> {
+) -> Result<Json<Vec<Task>>, ApiError> {
+    // Verify project exists
+    state
+        .store
+        .get_project(&project_id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Project", &project_id))?;
+
     state
         .store
         .list_project_tasks(&project_id)
         .await
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 #[derive(Deserialize)]
@@ -318,17 +400,18 @@ async fn create_project_task(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Json(body): Json<CreateProjectTaskBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.description.trim().is_empty() {
+        return Err(ApiError::bad_request("Task description cannot be empty"));
+    }
+
     // Look up project to get repo_url
     let project = state
         .store
         .get_project(&project_id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or((
-            StatusCode::NOT_FOUND,
-            format!("Project {project_id} not found"),
-        ))?;
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Project", &project_id))?;
 
     let task = Task::new(body.description)
         .with_repo(project.repo_url)
@@ -338,7 +421,7 @@ async fn create_project_task(
         .store
         .create_task(&task)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(ApiError::internal)?;
 
     if let Some(ref nurl) = state.nats_url {
         let nurl = nurl.clone();
@@ -354,13 +437,21 @@ async fn create_project_task(
 async fn project_stats(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> Result<Json<crate::store::ProjectStats>, (StatusCode, String)> {
+) -> Result<Json<crate::store::ProjectStats>, ApiError> {
+    // Verify project exists
+    state
+        .store
+        .get_project(&project_id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Project", &project_id))?;
+
     state
         .store
         .get_project_stats(&project_id)
         .await
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 // ── Task templates ───────────────────────────────────────────────────────────
@@ -368,13 +459,21 @@ async fn project_stats(
 async fn list_templates(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-) -> Result<Json<Vec<crate::store::TaskTemplate>>, (StatusCode, String)> {
+) -> Result<Json<Vec<crate::store::TaskTemplate>>, ApiError> {
+    // Verify project exists
+    state
+        .store
+        .get_project(&project_id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Project", &project_id))?;
+
     state
         .store
         .list_templates(&project_id)
         .await
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 #[derive(Deserialize)]
@@ -387,38 +486,53 @@ async fn create_template(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
     Json(body): Json<CreateTemplateBody>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, ApiError> {
+    if body.name.trim().is_empty() {
+        return Err(ApiError::bad_request("Template name cannot be empty"));
+    }
+    if body.description.trim().is_empty() {
+        return Err(ApiError::bad_request("Template description cannot be empty"));
+    }
+
+    // Verify project exists
+    state
+        .store
+        .get_project(&project_id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Project", &project_id))?;
+
     state
         .store
         .create_template(&project_id, &body.name, &body.description)
         .await
         .map(|_| StatusCode::CREATED)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 async fn delete_template(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, ApiError> {
     state
         .store
         .delete_template(&id)
         .await
         .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 // ── Tasks ─────────────────────────────────────────────────────────────────────
 
 async fn list_tasks(
     State(state): State<AppState>,
-) -> Result<Json<Vec<Task>>, (StatusCode, String)> {
+) -> Result<Json<Vec<Task>>, ApiError> {
     state
         .store
         .list_tasks(None)
         .await
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 #[derive(Deserialize)]
@@ -430,16 +544,22 @@ struct CreateTaskBody {
 async fn create_task(
     State(state): State<AppState>,
     Json(body): Json<CreateTaskBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if body.description.trim().is_empty() {
+        return Err(ApiError::bad_request("Task description cannot be empty"));
+    }
     let mut task = Task::new(body.description);
     if let Some(url) = body.repo_url {
+        if url.trim().is_empty() {
+            return Err(ApiError::bad_request("Task repo_url cannot be empty when provided"));
+        }
         task = task.with_repo(url);
     }
     let id = state
         .store
         .create_task(&task)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(ApiError::internal)?;
 
     // Notify waiting agent workers via NATS (best-effort — ignore errors)
     if let Some(ref nurl) = state.nats_url {
@@ -463,7 +583,23 @@ async fn patch_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<PatchTaskBody>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, ApiError> {
+    // Verify task exists
+    let task = state
+        .store
+        .get_task(&id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Task", &id))?;
+
+    // Only in-progress or claimed tasks can be completed
+    if task.status == crate::tasks::TaskStatus::Done {
+        return Err(ApiError::conflict(format!("Task '{id}' is already done")));
+    }
+    if task.status == crate::tasks::TaskStatus::Open {
+        return Err(ApiError::conflict(format!("Task '{id}' has not been claimed yet")));
+    }
+
     state
         .store
         .complete_task(
@@ -473,7 +609,7 @@ async fn patch_task(
             body.pr_url.as_deref(),
         )
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(ApiError::internal)?;
 
     let _ = state.broadcaster.send(WsEvent::TaskUpdate {
         task_id: id,
@@ -488,11 +624,11 @@ async fn patch_task(
 async fn get_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<Task>, (StatusCode, String)> {
+) -> Result<Json<Task>, ApiError> {
     match state.store.get_task(&id).await {
         Ok(Some(t)) => Ok(Json(t)),
-        Ok(None) => Err((StatusCode::NOT_FOUND, format!("Task {id} not found"))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+        Ok(None) => Err(ApiError::not_found("Task", &id)),
+        Err(e) => Err(ApiError::internal(e)),
     }
 }
 
@@ -507,7 +643,29 @@ async fn update_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(body): Json<UpdateTaskBody>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, ApiError> {
+    // Verify task exists
+    let task = state
+        .store
+        .get_task(&id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Task", &id))?;
+
+    // Only open tasks can be edited
+    if task.status != crate::tasks::TaskStatus::Open {
+        return Err(ApiError::conflict(format!(
+            "Task '{id}' cannot be updated in '{}' status — only open tasks can be edited",
+            task.status
+        )));
+    }
+
+    if let Some(ref desc) = body.description {
+        if desc.trim().is_empty() {
+            return Err(ApiError::bad_request("Task description cannot be empty"));
+        }
+    }
+
     // repo_url: None (field absent) = don't touch; Some(Value::Null) = clear; Some(Value::String) = set
     let repo_update: Option<Option<&str>> = match &body.repo_url {
         None => None,
@@ -519,7 +677,7 @@ async fn update_task(
         .store
         .update_task(&id, body.description.as_deref(), repo_update)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(ApiError::internal)?;
 
     let _ = state.broadcaster.send(WsEvent::TaskUpdate {
         task_id: id,
@@ -533,12 +691,20 @@ async fn update_task(
 async fn delete_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, ApiError> {
+    // Verify task exists
+    state
+        .store
+        .get_task(&id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Task", &id))?;
+
     state
         .store
         .delete_task(&id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(ApiError::internal)?;
 
     let _ = state.broadcaster.send(WsEvent::TaskUpdate {
         task_id: id,
@@ -552,12 +718,24 @@ async fn delete_task(
 async fn requeue_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, ApiError> {
+    // Verify task exists and check status
+    let task = state
+        .store
+        .get_task(&id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Task", &id))?;
+
+    if task.status == crate::tasks::TaskStatus::Open {
+        return Err(ApiError::conflict(format!("Task '{id}' is already open")));
+    }
+
     state
         .store
         .requeue_task(&id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(ApiError::internal)?;
 
     let _ = state.broadcaster.send(WsEvent::TaskUpdate {
         task_id: id.clone(),
@@ -580,12 +758,30 @@ async fn requeue_task(
 async fn heartbeat_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, ApiError> {
+    // Verify task exists
+    let task = state
+        .store
+        .get_task(&id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Task", &id))?;
+
+    if !matches!(
+        task.status,
+        crate::tasks::TaskStatus::Claimed | crate::tasks::TaskStatus::InProgress
+    ) {
+        return Err(ApiError::conflict(format!(
+            "Task '{id}' is not active (status: {})",
+            task.status
+        )));
+    }
+
     state
         .store
         .heartbeat_task(&id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(ApiError::internal)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -600,7 +796,7 @@ struct EventQuery {
 async fn list_events(
     State(state): State<AppState>,
     Query(q): Query<EventQuery>,
-) -> Result<Json<Vec<crate::events::PipelineEvent>>, (StatusCode, String)> {
+) -> Result<Json<Vec<crate::events::PipelineEvent>>, ApiError> {
     let limit = q.limit.unwrap_or(50);
     let events = if let Some(agent) = q.agent {
         state.store.get_agent_events(&agent, limit).await
@@ -609,30 +805,38 @@ async fn list_events(
     };
     events
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 async fn list_failures(
     State(state): State<AppState>,
-) -> Result<Json<Vec<crate::events::PipelineEvent>>, (StatusCode, String)> {
+) -> Result<Json<Vec<crate::events::PipelineEvent>>, ApiError> {
     state
         .store
         .get_recent_failures(24)
         .await
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 async fn list_task_events(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<Vec<crate::events::PipelineEvent>>, (StatusCode, String)> {
+) -> Result<Json<Vec<crate::events::PipelineEvent>>, ApiError> {
+    // Verify task exists
+    state
+        .store
+        .get_task(&id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::not_found("Task", &id))?;
+
     state
         .store
         .get_task_events(&id, 200)
         .await
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 // ── Knowledge ─────────────────────────────────────────────────────────────────
@@ -663,19 +867,25 @@ struct CreateKnowledgeBody {
 async fn list_knowledge(
     State(state): State<AppState>,
     Query(q): Query<KnowledgeListQuery>,
-) -> Result<Json<Vec<crate::store::KnowledgeChunk>>, (StatusCode, String)> {
+) -> Result<Json<Vec<crate::store::KnowledgeChunk>>, ApiError> {
     state
         .store
         .list_knowledge(q.tag.as_deref(), q.limit.unwrap_or(50))
         .await
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 async fn create_knowledge(
     State(state): State<AppState>,
     Json(body): Json<CreateKnowledgeBody>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, ApiError> {
+    if body.content.trim().is_empty() {
+        return Err(ApiError::bad_request("Knowledge content cannot be empty"));
+    }
+    if body.source.trim().is_empty() {
+        return Err(ApiError::bad_request("Knowledge source cannot be empty"));
+    }
     let tags: Vec<&str> = body
         .tags
         .as_deref()
@@ -696,19 +906,22 @@ async fn create_knowledge(
         )
         .await
         .map(|_| StatusCode::CREATED)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 async fn search_knowledge(
     State(state): State<AppState>,
     Query(q): Query<KnowledgeQuery>,
-) -> Result<Json<Vec<crate::store::KnowledgeChunk>>, (StatusCode, String)> {
+) -> Result<Json<Vec<crate::store::KnowledgeChunk>>, ApiError> {
+    if q.q.trim().is_empty() {
+        return Err(ApiError::bad_request("Search query 'q' cannot be empty"));
+    }
     state
         .store
         .search_knowledge(&q.q, q.limit.unwrap_or(5))
         .await
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 #[derive(Deserialize)]
@@ -722,7 +935,11 @@ struct SemanticQuery {
 async fn semantic_search(
     State(state): State<AppState>,
     Query(q): Query<SemanticQuery>,
-) -> Result<Json<Vec<crate::store::KnowledgeChunk>>, (StatusCode, String)> {
+) -> Result<Json<Vec<crate::store::KnowledgeChunk>>, ApiError> {
+    if q.q.trim().is_empty() {
+        return Err(ApiError::bad_request("Search query 'q' cannot be empty"));
+    }
+
     let limit = q.limit.unwrap_or(10);
 
     // Try to embed the query
@@ -738,7 +955,7 @@ async fn semantic_search(
                 .store
                 .search_knowledge_vector(&v, limit)
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(ApiError::internal)?;
 
             // If vector search returned results, use them; otherwise fall back
             if results.is_empty() {
@@ -747,7 +964,7 @@ async fn semantic_search(
                     .search_knowledge(&q.q, limit)
                     .await
                     .map(Json)
-                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+                    .map_err(ApiError::internal)
             } else {
                 Ok(Json(results))
             }
@@ -759,7 +976,7 @@ async fn semantic_search(
                 .search_knowledge(&q.q, limit)
                 .await
                 .map(Json)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+                .map_err(ApiError::internal)
         }
     }
 }
@@ -845,7 +1062,7 @@ struct BrowseResponse {
 async fn browse_knowledge(
     State(state): State<AppState>,
     Query(q): Query<BrowseQuery>,
-) -> Result<Json<BrowseResponse>, (StatusCode, String)> {
+) -> Result<Json<BrowseResponse>, ApiError> {
     let (items, total) = state
         .store
         .list_knowledge_filtered(
@@ -856,31 +1073,31 @@ async fn browse_knowledge(
             q.offset.unwrap_or(0),
         )
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(ApiError::internal)?;
     Ok(Json(BrowseResponse { items, total }))
 }
 
 async fn delete_knowledge(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
+) -> Result<StatusCode, ApiError> {
     state
         .store
         .delete_knowledge(&id)
         .await
         .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 async fn stats(
     State(state): State<AppState>,
-) -> Result<Json<crate::store::Stats>, (StatusCode, String)> {
+) -> Result<Json<crate::store::Stats>, ApiError> {
     state
         .store
         .get_stats()
         .await
         .map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -889,14 +1106,14 @@ async fn health() -> Json<serde_json::Value> {
 
 async fn cluster_info(
     State(state): State<AppState>,
-) -> Result<Json<crate::cluster::ClusterInfo>, (StatusCode, String)> {
+) -> Result<Json<crate::cluster::ClusterInfo>, ApiError> {
     let info = if state.backend == "k8s" {
         crate::cluster::get_cluster_info_k8s().await
     } else {
         crate::cluster::get_cluster_info_docker().await
     };
     info.map(Json)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        .map_err(ApiError::internal)
 }
 
 // ── Resource metrics ─────────────────────────────────────────────────────────
