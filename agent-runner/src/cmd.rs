@@ -41,3 +41,11 @@ pub fn which(cmd: &str) -> bool {
         .map(|s| s.success())
         .unwrap_or(false)
 }
+
+/// Check if a K8s cluster is actually reachable (not just kubectl binary exists).
+pub async fn cluster_reachable() -> bool {
+    run("kubectl", &["cluster-info", "--request-timeout=3s"], None)
+        .await
+        .map(|o| o.success)
+        .unwrap_or(false)
+}

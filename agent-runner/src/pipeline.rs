@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tracing::warn;
 
-use crate::cmd::{self, which};
+use crate::cmd::{self, cluster_reachable, which};
 use crate::nats_client::NatsPublisher;
 use crate::state::AgentState;
 
@@ -136,8 +136,9 @@ async fn run_pipeline(
     step_clone(config, state, state_file, repo_dir, nats).await?;
 
     // ── 2. K8s namespace provisioning (optional) ─────────────────────────
-    let has_kubectl = which("kubectl");
-    let has_helm = which("helm");
+    // Check if K8s cluster is actually reachable (not just binary exists)
+    let has_kubectl = which("kubectl") && cluster_reachable().await;
+    let has_helm = which("helm") && has_kubectl;
     if has_kubectl {
         step_k8s_provision(config, state, state_file, nats).await;
     } else {
