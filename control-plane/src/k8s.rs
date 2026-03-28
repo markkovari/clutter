@@ -12,7 +12,200 @@ use kube::{
     runtime::watcher,
 };
 use std::collections::BTreeMap;
-use tracing::info;
+use tracing::{info, warn};
+
+// ── Shared SSH config rewriting ──────────────────────────────────────────────
+
+/// Rewrite an SSH config for use inside a container.
+/// Strips macOS-only directives and rewrites paths.
+pub fn rewrite_ssh_config(host_config: &str, host_home: &str, container_ssh_dir: &str) -> String {
+    host_config
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim().to_lowercase();
+            !(trimmed.starts_with("usekeychain")
+                || trimmed.starts_with("addkeystoagent")
+                || trimmed.starts_with("include")
+                || (trimmed.starts_with('#') && trimmed.contains("orbstack")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace(host_home, "/home/agent")
+        .replace("~/.ssh", container_ssh_dir)
+        .replace("/home/agent/.ssh/", &format!("{container_ssh_dir}/"))
+}
+
+// ── Credential packaging ─────────────────────────────────────────────────────
+
+/// Read regular files from a directory (skip sockets, large files, known non-credentials).
+fn read_dir_files(path: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+    let mut map = BTreeMap::new();
+    let entries = match std::fs::read_dir(path) {
+        Ok(e) => e,
+        Err(_) => return map,
+    };
+    for entry in entries.flatten() {
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.ends_with(".sock") || name.starts_with("agent") || name == "environment" {
+            continue;
+        }
+        if let Ok(data) = std::fs::read(entry.path()) {
+            if data.len() <= 100_000 {
+                map.insert(name, data);
+            }
+        }
+    }
+    map
+}
+
+/// Extract Claude OAuth credentials from macOS Keychain.
+fn extract_claude_credentials() -> Option<Vec<u8>> {
+    let output = std::process::Command::new("security")
+        .args([
+            "find-generic-password",
+            "-s",
+            "Claude Code-credentials",
+            "-w",
+        ])
+        .output()
+        .ok()?;
+    if output.status.success() {
+        let creds = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !creds.is_empty() {
+            return Some(creds.into_bytes());
+        }
+    }
+    None
+}
+
+/// Create K8s Secrets containing host credentials for an agent Job.
+async fn create_credential_secrets(
+    client: &Client,
+    job_name: &str,
+    namespace: &str,
+) -> Result<(String, String)> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| "/root".to_string());
+
+    let ssh_secret_name = format!("creds-ssh-{job_name}");
+    let claude_secret_name = format!("creds-claude-{job_name}");
+    let secret_api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+
+    // ── SSH Secret ───────────────────────────────────────────────────────
+    let mut ssh_data: BTreeMap<String, k8s_openapi::ByteString> = BTreeMap::new();
+    let ssh_dir = std::path::PathBuf::from(&home).join(".ssh");
+    if ssh_dir.exists() {
+        for (name, data) in read_dir_files(&ssh_dir) {
+            if name == "config" {
+                let rewritten =
+                    rewrite_ssh_config(&String::from_utf8_lossy(&data), &home, "/home/agent/.ssh");
+                ssh_data.insert(name, k8s_openapi::ByteString(rewritten.into_bytes()));
+            } else {
+                ssh_data.insert(name, k8s_openapi::ByteString(data));
+            }
+        }
+    }
+
+    let ssh_secret = Secret {
+        metadata: ObjectMeta {
+            name: Some(ssh_secret_name.clone()),
+            namespace: Some(namespace.to_string()),
+            labels: Some(BTreeMap::from([
+                ("clutter/managed".into(), "true".into()),
+                ("clutter/job-name".into(), job_name.to_string()),
+            ])),
+            ..Default::default()
+        },
+        data: Some(ssh_data),
+        ..Default::default()
+    };
+
+    match secret_api.create(&PostParams::default(), &ssh_secret).await {
+        Ok(_) => info!(name = %ssh_secret_name, "SSH Secret created"),
+        Err(kube::Error::Api(e)) if e.code == 409 => {
+            secret_api
+                .replace(&ssh_secret_name, &PostParams::default(), &ssh_secret)
+                .await
+                .context("Failed to replace SSH Secret")?;
+        }
+        Err(e) => return Err(e).context("Failed to create SSH Secret"),
+    }
+
+    // ── Claude Secret ────────────────────────────────────────────────────
+    let mut claude_data: BTreeMap<String, k8s_openapi::ByteString> = BTreeMap::new();
+
+    if let Some(creds) = extract_claude_credentials() {
+        claude_data.insert(".credentials.json".into(), k8s_openapi::ByteString(creds));
+    }
+
+    let claude_json = std::path::PathBuf::from(&home).join(".claude.json");
+    if let Ok(data) = std::fs::read(&claude_json) {
+        claude_data.insert("claude.json".into(), k8s_openapi::ByteString(data));
+    }
+
+    for name in ["settings.json", "mcp-needs-auth-cache.json"] {
+        let p = std::path::PathBuf::from(&home).join(".claude").join(name);
+        if let Ok(data) = std::fs::read(&p) {
+            claude_data.insert(name.to_string(), k8s_openapi::ByteString(data));
+        }
+    }
+
+    let kube_config = std::path::PathBuf::from(&home).join(".kube/config");
+    if let Ok(data) = std::fs::read(&kube_config) {
+        claude_data.insert("kube-config".into(), k8s_openapi::ByteString(data));
+    }
+
+    let claude_secret = Secret {
+        metadata: ObjectMeta {
+            name: Some(claude_secret_name.clone()),
+            namespace: Some(namespace.to_string()),
+            labels: Some(BTreeMap::from([
+                ("clutter/managed".into(), "true".into()),
+                ("clutter/job-name".into(), job_name.to_string()),
+            ])),
+            ..Default::default()
+        },
+        data: Some(claude_data),
+        ..Default::default()
+    };
+
+    match secret_api
+        .create(&PostParams::default(), &claude_secret)
+        .await
+    {
+        Ok(_) => info!(name = %claude_secret_name, "Claude Secret created"),
+        Err(kube::Error::Api(e)) if e.code == 409 => {
+            secret_api
+                .replace(&claude_secret_name, &PostParams::default(), &claude_secret)
+                .await
+                .context("Failed to replace Claude Secret")?;
+        }
+        Err(e) => return Err(e).context("Failed to create Claude Secret"),
+    }
+
+    Ok((ssh_secret_name, claude_secret_name))
+}
+
+/// Delete credential Secrets for a completed Job.
+async fn delete_credential_secrets(client: &Client, job_name: &str, namespace: &str) {
+    let secret_api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    for name in [
+        format!("creds-ssh-{job_name}"),
+        format!("creds-claude-{job_name}"),
+    ] {
+        if let Err(e) = secret_api.delete(&name, &DeleteParams::default()).await {
+            warn!(secret = %name, "Credential Secret cleanup failed: {e}");
+        }
+    }
+}
 
 /// Provisions an airgapped K8s namespace for one agent session.
 /// Returns when the namespace is ready.
@@ -359,55 +552,45 @@ impl AgentJob {
             }
         }
 
-        // Resolve HOME for hostPath mounts
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_else(|_| "/root".to_string());
+        // ── Package host credentials into K8s Secrets ────────────────────
+        let (ssh_secret, claude_secret) =
+            create_credential_secrets(&client, name, &namespace).await?;
 
-        let mut volume_mounts: Vec<serde_json::Value> = Vec::new();
-        let mut volumes: Vec<serde_json::Value> = Vec::new();
+        // ── Volumes: Secrets (read-only) + emptyDirs (writable targets) ──
+        let volumes = serde_json::json!([
+            { "name": "ssh-secret",    "secret": { "secretName": ssh_secret,    "defaultMode": 384 } },
+            { "name": "claude-secret", "secret": { "secretName": claude_secret, "defaultMode": 420 } },
+            { "name": "ssh-dir",    "emptyDir": {} },
+            { "name": "claude-dir", "emptyDir": {} }
+        ]);
 
-        // ~/.claude — Claude Code OAuth session (read-only)
-        let claude_path = format!("{home}/.claude");
-        if std::path::Path::new(&claude_path).exists() {
-            volumes.push(serde_json::json!({
-                "name": "claude-config",
-                "hostPath": { "path": claude_path, "type": "Directory" }
-            }));
-            volume_mounts.push(serde_json::json!({
-                "name": "claude-config",
-                "mountPath": "/root/.claude",
-                "readOnly": true
-            }));
-        }
+        // ── Init container: copy Secrets → writable emptyDirs ────────────
+        let init_containers = serde_json::json!([{
+            "name": "setup-creds",
+            "image": "busybox:latest",
+            "command": ["sh", "-c", concat!(
+                "cp -a /secrets/ssh/* /home/agent/.ssh/ 2>/dev/null; ",
+                "chmod 600 /home/agent/.ssh/* 2>/dev/null; ",
+                "cp -a /secrets/claude/* /home/agent/.claude/ 2>/dev/null; ",
+                // Move claude.json and kube-config to their expected paths
+                "[ -f /home/agent/.claude/claude.json ] && mv /home/agent/.claude/claude.json /home/agent/.claude.json; ",
+                "mkdir -p /home/agent/.kube; ",
+                "[ -f /home/agent/.claude/kube-config ] && mv /home/agent/.claude/kube-config /home/agent/.kube/config; ",
+                "true"
+            )],
+            "volumeMounts": [
+                { "name": "ssh-secret",    "mountPath": "/secrets/ssh",    "readOnly": true },
+                { "name": "claude-secret", "mountPath": "/secrets/claude", "readOnly": true },
+                { "name": "ssh-dir",       "mountPath": "/home/agent/.ssh" },
+                { "name": "claude-dir",    "mountPath": "/home/agent/.claude" }
+            ]
+        }]);
 
-        // ~/.ssh — SSH keys for git clone/push and gh CLI (read-only)
-        let ssh_path = format!("{home}/.ssh");
-        if std::path::Path::new(&ssh_path).exists() {
-            volumes.push(serde_json::json!({
-                "name": "ssh-keys",
-                "hostPath": { "path": ssh_path, "type": "Directory" }
-            }));
-            volume_mounts.push(serde_json::json!({
-                "name": "ssh-keys",
-                "mountPath": "/root/.ssh",
-                "readOnly": true
-            }));
-        }
-
-        // ~/.kube/config — kubectl/helm in the agent hits the host cluster
-        let kube_config_path = format!("{home}/.kube/config");
-        if std::path::Path::new(&kube_config_path).exists() {
-            volumes.push(serde_json::json!({
-                "name": "kube-config",
-                "hostPath": { "path": kube_config_path, "type": "File" }
-            }));
-            volume_mounts.push(serde_json::json!({
-                "name": "kube-config",
-                "mountPath": "/root/.kube/config",
-                "readOnly": true
-            }));
-        }
+        // ── Main container mounts the writable emptyDirs ─────────────────
+        let volume_mounts = serde_json::json!([
+            { "name": "ssh-dir",    "mountPath": "/home/agent/.ssh" },
+            { "name": "claude-dir", "mountPath": "/home/agent/.claude" }
+        ]);
 
         // Build the Job manifest
         let job: Job = serde_json::from_value(serde_json::json!({
@@ -418,18 +601,23 @@ impl AgentJob {
                 "namespace": namespace,
                 "labels": {
                     "clutter/managed": "true",
-                    "clutter/job-name": name
+                    "clutter/job-name": name,
+                    "app.kubernetes.io/part-of": "clutter"
                 }
             },
             "spec": {
-                "backoffLimit": 0,          // fail fast — no retries
-                "ttlSecondsAfterFinished": 3600,  // auto-clean after 1h
+                "backoffLimit": 0,
+                "ttlSecondsAfterFinished": 3600,
                 "template": {
                     "metadata": {
-                        "labels": { "clutter/job-name": name }
+                        "labels": {
+                            "clutter/job-name": name,
+                            "app.kubernetes.io/part-of": "clutter"
+                        }
                     },
                     "spec": {
                         "restartPolicy": "Never",
+                        "initContainers": init_containers,
                         "containers": [{
                             "name": "agent",
                             "image": image,
@@ -528,6 +716,10 @@ impl AgentJob {
             .await
             .context("Failed to delete Kubernetes Job")?;
         info!(job = %self.job_name, "Kubernetes Job deleted");
+
+        // Clean up credential Secrets
+        delete_credential_secrets(&self.client, &self.job_name, &self.namespace).await;
+
         Ok(())
     }
 }
@@ -540,5 +732,44 @@ mod tests {
     fn test_namespace_name() {
         assert_eq!(namespace_name("agent-1"), "clutter-agent-agent-1");
         assert_eq!(namespace_name("42"), "clutter-agent-42");
+    }
+
+    #[test]
+    fn test_rewrite_ssh_config() {
+        let config = "\
+# Added by OrbStack: 'orb' SSH host for Linux machines
+Include ~/.orbstack/ssh/config
+
+Host github.com
+  AddKeysToAgent yes
+  UseKeychain yes
+  IdentityFile ~/.ssh/my_key
+
+Host server
+  HostName server.example.com
+  User deploy
+";
+        let rewritten = rewrite_ssh_config(config, "/Users/testuser", "/home/agent/.ssh");
+        assert!(!rewritten.contains("UseKeychain"));
+        assert!(!rewritten.contains("AddKeysToAgent"));
+        assert!(!rewritten.contains("Include"));
+        assert!(!rewritten.contains("orbstack"));
+        assert!(rewritten.contains("/home/agent/.ssh/my_key"));
+        assert!(rewritten.contains("Host github.com"));
+        assert!(rewritten.contains("Host server"));
+    }
+
+    #[test]
+    fn test_read_dir_files_skips_non_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("id_ed25519"), "key").unwrap();
+        std::fs::write(dir.path().join("id_ed25519.pub"), "pubkey").unwrap();
+        std::fs::write(dir.path().join("known_hosts"), "hosts").unwrap();
+        std::fs::write(dir.path().join("environment"), "skip").unwrap();
+
+        let files = read_dir_files(dir.path());
+        assert!(files.contains_key("id_ed25519"));
+        assert!(files.contains_key("known_hosts"));
+        assert!(!files.contains_key("environment"));
     }
 }
