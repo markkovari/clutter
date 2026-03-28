@@ -5,7 +5,6 @@ docs/
 features/
 test-repo/
 helm/
-embedder/
 node_modules/
 dist/
 .turbo/

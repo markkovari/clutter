@@ -64,7 +64,6 @@ jobs:
   docker:
     name: Docker (${{ matrix.image.name }})
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [rust, rust-fmt, dashboard]
     strategy:
       fail-fast: false
