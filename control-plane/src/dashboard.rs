@@ -1,9 +1,10 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Router,
     extract::{
-        Path, Query, State,
+        MatchedPath, Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::StatusCode,
@@ -13,8 +14,13 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
-use tower_http::{cors::CorsLayer, services::ServeDir};
-use tracing::info;
+use tower_http::{
+    classify::ServerErrorsFailureClass,
+    cors::CorsLayer,
+    services::ServeDir,
+    trace::TraceLayer,
+};
+use tracing::{Span, info};
 
 use crate::broadcast::{Broadcaster, WsEvent};
 use crate::resources::ResourceMonitor;
@@ -123,6 +129,49 @@ pub fn build_router_full(
         .route("/api/cluster", get(cluster_info))
         .route("/api/health", get(health))
         .nest_service("/", ServeDir::new(serve_dir))
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(|request: &axum::http::Request<_>| {
+                    let matched_path = request
+                        .extensions()
+                        .get::<MatchedPath>()
+                        .map(MatchedPath::as_str);
+                    tracing::info_span!(
+                        "http_request",
+                        method = %request.method(),
+                        path = %request.uri().path(),
+                        matched_path,
+                        status = tracing::field::Empty,
+                        latency_ms = tracing::field::Empty,
+                    )
+                })
+                .on_response(
+                    |response: &axum::http::Response<_>,
+                     latency: Duration,
+                     span: &Span| {
+                        let status = response.status().as_u16();
+                        span.record("status", status);
+                        span.record("latency_ms", latency.as_millis() as u64);
+                        tracing::info!(
+                            status,
+                            latency_ms = latency.as_millis() as u64,
+                            "request completed"
+                        );
+                    },
+                )
+                .on_failure(
+                    |error: ServerErrorsFailureClass,
+                     latency: Duration,
+                     span: &Span| {
+                        span.record("latency_ms", latency.as_millis() as u64);
+                        tracing::error!(
+                            error = %error,
+                            latency_ms = latency.as_millis() as u64,
+                            "request failed"
+                        );
+                    },
+                ),
+        )
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
