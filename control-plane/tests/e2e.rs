@@ -738,6 +738,7 @@ async fn scenario_knowledge_limit_respected() {
                 Some("assistant"),
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();

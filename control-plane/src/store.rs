@@ -93,6 +93,7 @@ impl EventStore {
             "DEFINE FIELD IF NOT EXISTS created_at ON tasks TYPE datetime",
             "DEFINE FIELD IF NOT EXISTS updated_at ON tasks TYPE datetime",
             "DEFINE TABLE IF NOT EXISTS knowledge SCHEMAFULL",
+            "DEFINE FIELD IF NOT EXISTS kind ON knowledge TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS content ON knowledge TYPE string",
             "DEFINE FIELD IF NOT EXISTS source ON knowledge TYPE string",
             "DEFINE FIELD IF NOT EXISTS agent_id ON knowledge TYPE option<string>",
@@ -577,6 +578,7 @@ impl EventStore {
     // ── Knowledge layer ───────────────────────────────────────────────────────
 
     /// Store a knowledge chunk with optional project/task context.
+    /// `kind`: "build_recipe", "error_fix", "convention", "task_summary", or None for legacy.
     pub async fn store_knowledge(
         &self,
         content: &str,
@@ -586,11 +588,13 @@ impl EventStore {
         role: Option<&str>,
         project_id: Option<&str>,
         task_id: Option<&str>,
+        kind: Option<&str>,
     ) -> Result<()> {
         let tags_vec: Vec<String> = tags.iter().map(|s| s.to_string()).collect();
         self.db
             .query(
                 "CREATE knowledge SET
+                    kind = $kind,
                     content = $content,
                     source = $source,
                     agent_id = $agent_id,
@@ -601,6 +605,7 @@ impl EventStore {
                     created_at = time::now()",
             )
             .bind(("content", content.to_string()))
+            .bind(("kind", kind.unwrap_or("").to_string()))
             .bind(("source", source.to_string()))
             .bind(("agent_id", agent_id.unwrap_or("").to_string()))
             .bind(("role", role.unwrap_or("system").to_string()))
@@ -769,6 +774,28 @@ impl EventStore {
         Ok(())
     }
 
+    /// Query knowledge by kind and project (e.g., get the build recipe for a project).
+    /// Returns the most recent match.
+    pub async fn get_knowledge_by_kind(
+        &self,
+        kind: &str,
+        project_id: Option<&str>,
+    ) -> Result<Option<KnowledgeChunk>> {
+        let fetch_limit = 100usize;
+        let mut result = self
+            .db
+            .query("SELECT * FROM knowledge ORDER BY created_at DESC LIMIT $limit")
+            .bind(("limit", fetch_limit))
+            .await
+            .context("Failed to query knowledge")?;
+        let all: Vec<KnowledgeChunk> = result.take(0).unwrap_or_default();
+
+        Ok(all.into_iter().find(|k| {
+            k.kind.as_deref() == Some(kind)
+                && (project_id.is_none() || k.project_id.as_deref() == project_id)
+        }))
+    }
+
     // ── Project stats ────────────────────────────────────────────────────────
 
     /// Get aggregated stats for a project.
@@ -865,6 +892,9 @@ impl EventStore {
 pub struct KnowledgeChunk {
     #[serde(default)]
     pub id: Option<surrealdb::sql::Thing>,
+    /// Knowledge type: "build_recipe", "error_fix", "convention", "task_summary"
+    #[serde(default)]
+    pub kind: Option<String>,
     pub content: String,
     pub source: String,
     #[serde(default)]
@@ -1086,6 +1116,7 @@ mod tests {
                 Some("assistant"),
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -1096,6 +1127,7 @@ mod tests {
                 &["angular"],
                 Some("agent-2"),
                 Some("assistant"),
+                None,
                 None,
                 None,
             )
@@ -1120,6 +1152,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -1128,6 +1161,7 @@ mod tests {
                 "Helm deploy requires --wait",
                 "task-deploy",
                 &["deployment"],
+                None,
                 None,
                 None,
                 None,

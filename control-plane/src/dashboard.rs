@@ -658,6 +658,7 @@ struct CreateKnowledgeBody {
     role: Option<String>,
     project_id: Option<String>,
     task_id: Option<String>,
+    kind: Option<String>,
 }
 
 async fn list_knowledge(
@@ -693,6 +694,7 @@ async fn create_knowledge(
             body.role.as_deref(),
             body.project_id.as_deref(),
             body.task_id.as_deref(),
+            body.kind.as_deref(),
         )
         .await
         .map(|_| StatusCode::CREATED)

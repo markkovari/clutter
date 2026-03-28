@@ -432,6 +432,7 @@ async fn scalable_agent_worker(
                         Some("system"),
                         task.project_id.as_deref(),
                         Some(&task_id),
+                        Some("task_summary"),
                     )
                     .await;
                 let _ = store
@@ -457,6 +458,7 @@ async fn scalable_agent_worker(
                         Some("system"),
                         task.project_id.as_deref(),
                         Some(&task_id),
+                        Some("task_summary"),
                     )
                     .await;
 
