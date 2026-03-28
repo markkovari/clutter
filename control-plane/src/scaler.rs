@@ -187,30 +187,76 @@ impl AgentPool {
                 .await
                 .is_some();
 
+            let actions =
+                compute_scaling_actions(active, open_tasks, min, max, under_pressure);
+
             // ── Scale up ─────────────────────────────────────────────────
-            if open_tasks > active && active < max && !under_pressure {
-                let to_spawn = (open_tasks - active).min(max - active).min(2); // max 2 at a time
-                for _ in 0..to_spawn {
+            if actions.spawn_up > 0 {
+                for _ in 0..actions.spawn_up {
                     self.spawn_agent().await;
                 }
-                info!(open_tasks, active, spawned = to_spawn, "Scaled up");
+                info!(open_tasks, active, spawned = actions.spawn_up, "Scaled up");
             }
 
             // ── Scale down ───────────────────────────────────────────────
-            if open_tasks == 0 && active > min {
+            if actions.drain {
                 self.drain_one().await;
                 info!(active, min, "Scaled down (queue empty)");
             }
 
             // ── Enforce minimum ──────────────────────────────────────────
-            if active < min {
-                let to_spawn = min - active;
-                for _ in 0..to_spawn {
+            if actions.spawn_min > 0 {
+                for _ in 0..actions.spawn_min {
                     self.spawn_agent().await;
                 }
-                info!(active, min, spawned = to_spawn, "Enforcing minimum agents");
+                info!(active, min, spawned = actions.spawn_min, "Enforcing minimum agents");
             }
         }
+    }
+}
+
+/// Result of the auto-scaler's per-tick decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScalingActions {
+    /// Number of agents to spawn for demand (scale-up).
+    pub spawn_up: usize,
+    /// Whether to drain one idle agent (scale-down).
+    pub drain: bool,
+    /// Number of agents to spawn to enforce the minimum.
+    pub spawn_min: usize,
+}
+
+/// Pure function that computes scaling actions for one tick.
+///
+/// Mirrors the three independent checks in `run_scaler`:
+///   1. Scale up when demand exceeds capacity (capped at 2 per tick).
+///   2. Scale down when queue is empty and above minimum.
+///   3. Enforce minimum when agents have dropped below `min`.
+///
+/// Because these are independent `if` blocks (not `if-else`), multiple
+/// actions can fire in the same tick (e.g. scale-up + enforce-minimum
+/// are not mutually exclusive when `active` is stale).
+pub(crate) fn compute_scaling_actions(
+    active: usize,
+    open_tasks: usize,
+    min: usize,
+    max: usize,
+    under_pressure: bool,
+) -> ScalingActions {
+    let spawn_up = if open_tasks > active && active < max && !under_pressure {
+        (open_tasks - active).min(max - active).min(2)
+    } else {
+        0
+    };
+
+    let drain = open_tasks == 0 && active > min;
+
+    let spawn_min = if active < min { min - active } else { 0 };
+
+    ScalingActions {
+        spawn_up,
+        drain,
+        spawn_min,
     }
 }
 
@@ -479,5 +525,258 @@ async fn scalable_agent_worker(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broadcast;
+
+    // ── Helper ──────────────────────────────────────────────────────────
+
+    fn default_config() -> ScalerConfig {
+        ScalerConfig {
+            min_agents: 2,
+            max_agents: 6,
+            image: "test:latest".into(),
+            backend: "docker".into(),
+            default_repo: "https://github.com/test/repo".into(),
+            volumes: vec![],
+            nats_url: "nats://localhost:4222".into(),
+            base_branch: "main".into(),
+            control_plane_url: "http://localhost:4000".into(),
+            max_cpu_pct: 80,
+            poll_interval: Duration::from_secs(5),
+            instance_id: "test".into(),
+        }
+    }
+
+    async fn test_pool() -> (Arc<AgentPool>, tempfile::TempDir) {
+        let (store, dir) = EventStore::connect_temp().await.unwrap();
+        let broadcaster = broadcast::new_broadcaster();
+        let monitor = ResourceMonitor::new();
+        let pool = AgentPool::new(default_config(), Arc::new(store), broadcaster, monitor);
+        (pool, dir)
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // compute_scaling_actions — pure decision logic
+    // ════════════════════════════════════════════════════════════════════
+
+    // ── Scale-up ────────────────────────────────────────────────────────
+
+    #[test]
+    fn scale_up_when_demand_exceeds_active() {
+        let a = compute_scaling_actions(1, 3, 1, 6, false);
+        assert_eq!(a.spawn_up, 2); // capped at 2 per tick
+        assert!(!a.drain);
+        assert_eq!(a.spawn_min, 0);
+    }
+
+    #[test]
+    fn scale_up_capped_by_max() {
+        // active=5, open=10, max=6 → only 1 slot left
+        let a = compute_scaling_actions(5, 10, 1, 6, false);
+        assert_eq!(a.spawn_up, 1);
+    }
+
+    #[test]
+    fn scale_up_capped_at_two_per_tick() {
+        // 10 open, 0 active, max=20 → still only 2
+        let a = compute_scaling_actions(0, 10, 0, 20, false);
+        assert_eq!(a.spawn_up, 2);
+    }
+
+    #[test]
+    fn no_scale_up_at_max() {
+        let a = compute_scaling_actions(6, 10, 1, 6, false);
+        assert_eq!(a.spawn_up, 0);
+    }
+
+    #[test]
+    fn no_scale_up_when_demand_met() {
+        let a = compute_scaling_actions(3, 3, 1, 6, false);
+        assert_eq!(a.spawn_up, 0);
+    }
+
+    #[test]
+    fn no_scale_up_under_pressure() {
+        let a = compute_scaling_actions(1, 5, 1, 6, true);
+        assert_eq!(a.spawn_up, 0);
+    }
+
+    #[test]
+    fn no_scale_up_when_no_tasks() {
+        let a = compute_scaling_actions(2, 0, 1, 6, false);
+        assert_eq!(a.spawn_up, 0);
+    }
+
+    // ── Scale-down ──────────────────────────────────────────────────────
+
+    #[test]
+    fn scale_down_when_queue_empty_above_min() {
+        let a = compute_scaling_actions(3, 0, 2, 6, false);
+        assert!(a.drain);
+    }
+
+    #[test]
+    fn no_scale_down_at_minimum() {
+        let a = compute_scaling_actions(2, 0, 2, 6, false);
+        assert!(!a.drain);
+    }
+
+    #[test]
+    fn no_scale_down_below_minimum() {
+        let a = compute_scaling_actions(1, 0, 2, 6, false);
+        assert!(!a.drain);
+    }
+
+    #[test]
+    fn no_scale_down_with_open_tasks() {
+        let a = compute_scaling_actions(3, 1, 2, 6, false);
+        assert!(!a.drain);
+    }
+
+    // ── Enforce minimum ─────────────────────────────────────────────────
+
+    #[test]
+    fn enforce_min_when_below() {
+        let a = compute_scaling_actions(0, 0, 3, 6, false);
+        assert_eq!(a.spawn_min, 3);
+    }
+
+    #[test]
+    fn enforce_min_partial() {
+        let a = compute_scaling_actions(1, 0, 3, 6, false);
+        assert_eq!(a.spawn_min, 2);
+    }
+
+    #[test]
+    fn no_enforce_min_when_at_min() {
+        let a = compute_scaling_actions(3, 0, 3, 6, false);
+        assert_eq!(a.spawn_min, 0);
+    }
+
+    #[test]
+    fn no_enforce_min_when_above() {
+        let a = compute_scaling_actions(5, 0, 3, 6, false);
+        assert_eq!(a.spawn_min, 0);
+    }
+
+    // ── Combined / edge cases ───────────────────────────────────────────
+
+    #[test]
+    fn scale_down_and_enforce_min_do_not_both_fire() {
+        // active > min required for drain, active < min required for enforce
+        // These are mutually exclusive by definition.
+        for active in 0..10 {
+            for min in 0..10 {
+                let a = compute_scaling_actions(active, 0, min, 10, false);
+                assert!(
+                    !(a.drain && a.spawn_min > 0),
+                    "drain and enforce_min should be mutually exclusive \
+                     (active={active}, min={min})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scale_up_and_enforce_min_can_both_fire() {
+        // active=0, open=5, min=3, max=6 → scale_up=2, enforce_min=3
+        let a = compute_scaling_actions(0, 5, 3, 6, false);
+        assert_eq!(a.spawn_up, 2);
+        assert_eq!(a.spawn_min, 3);
+    }
+
+    #[test]
+    fn zero_min_zero_max_does_nothing() {
+        let a = compute_scaling_actions(0, 5, 0, 0, false);
+        assert_eq!(a.spawn_up, 0);
+        assert!(!a.drain);
+        assert_eq!(a.spawn_min, 0);
+    }
+
+    #[test]
+    fn pressure_blocks_scale_up_but_not_minimum() {
+        let a = compute_scaling_actions(0, 5, 2, 6, true);
+        assert_eq!(a.spawn_up, 0); // blocked by pressure
+        assert_eq!(a.spawn_min, 2); // still enforced
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // AgentPool — integration-level unit tests
+    // ════════════════════════════════════════════════════════════════════
+
+    #[tokio::test]
+    async fn pool_starts_empty() {
+        let (pool, _dir) = test_pool().await;
+        assert_eq!(pool.active_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn spawn_increments_active_count() {
+        let (pool, _dir) = test_pool().await;
+        pool.spawn_agent().await;
+        pool.spawn_agent().await;
+        // Workers will fail fast (no Docker), but haven't been cleaned up yet
+        // so they still count as active until finished.
+        let count = pool.active_count().await;
+        // Depending on timing, workers may finish instantly. Either way, the
+        // agent slots exist in the map.
+        let map_size = pool.agents.lock().await.len();
+        assert_eq!(map_size, 2);
+        assert!(count <= 2);
+    }
+
+    #[tokio::test]
+    async fn agent_ids_are_sequential() {
+        let (pool, _dir) = test_pool().await;
+        let id1 = pool.spawn_agent().await;
+        let id2 = pool.spawn_agent().await;
+        assert_eq!(id1, "test-agent-1");
+        assert_eq!(id2, "test-agent-2");
+    }
+
+    #[tokio::test]
+    async fn drain_one_returns_none_when_empty() {
+        let (pool, _dir) = test_pool().await;
+        assert!(pool.drain_one().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn drain_one_removes_or_signals_agent() {
+        let (pool, _dir) = test_pool().await;
+        pool.spawn_agent().await;
+        // Give the worker a moment to start and potentially finish
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let drained = pool.drain_one().await;
+        assert!(drained.is_some());
+    }
+
+    #[tokio::test]
+    async fn cleanup_finished_removes_done_agents() {
+        let (pool, _dir) = test_pool().await;
+        pool.spawn_agent().await;
+
+        // Signal the agent to shut down, then wait for it to finish.
+        {
+            let agents = pool.agents.lock().await;
+            for (_, slot) in agents.iter() {
+                let _ = slot.shutdown_tx.send(true);
+            }
+        }
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let agents = pool.agents.lock().await;
+            if agents.values().all(|s| s.handle.is_finished()) {
+                break;
+            }
+        }
+
+        pool.cleanup_finished().await;
+        let map_size = pool.agents.lock().await.len();
+        assert_eq!(map_size, 0);
     }
 }
