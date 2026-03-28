@@ -12,14 +12,16 @@ COPY Cargo.toml Cargo.lock ./
 # Copy crate manifests for dependency caching
 COPY control-plane/Cargo.toml control-plane/Cargo.toml
 COPY agent-runner/Cargo.toml agent-runner/Cargo.toml
+COPY embedder/Cargo.toml embedder/Cargo.toml
 
 # Create stubs so the workspace resolves and dependencies can be cached
-RUN mkdir -p control-plane/src agent-runner/src \
+RUN mkdir -p control-plane/src agent-runner/src embedder/src \
     && echo 'fn main() {}' > control-plane/src/main.rs \
     && echo '' > control-plane/src/lib.rs \
     && echo 'fn main() {}' > agent-runner/src/main.rs \
+    && echo 'fn main() {}' > embedder/src/main.rs \
     && cargo build --release --bin clutter-control-plane 2>/dev/null || true \
-    && rm -rf control-plane/src agent-runner/src
+    && rm -rf control-plane/src agent-runner/src embedder/src
 
 # Copy actual source
 COPY control-plane/src control-plane/src

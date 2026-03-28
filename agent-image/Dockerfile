@@ -9,12 +9,14 @@ WORKDIR /build
 # Copy workspace root files
 COPY Cargo.toml Cargo.lock ./
 
-# Copy only the agent-runner crate (and stubs for control-plane so the workspace resolves)
+# Copy crate source + stubs for other workspace members so Cargo resolves
 COPY agent-runner/ agent-runner/
 COPY control-plane/Cargo.toml control-plane/Cargo.toml
-RUN mkdir -p control-plane/src \
+COPY embedder/Cargo.toml embedder/Cargo.toml
+RUN mkdir -p control-plane/src embedder/src \
     && echo 'fn main() {}' > control-plane/src/main.rs \
-    && echo '' > control-plane/src/lib.rs
+    && echo '' > control-plane/src/lib.rs \
+    && echo 'fn main() {}' > embedder/src/main.rs
 
 RUN cargo build --release -p clutter-agent-runner
 
