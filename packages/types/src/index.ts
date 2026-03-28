@@ -54,6 +54,8 @@ export interface SystemLogEvent {
 export interface KnowledgeChunk {
   content: string;
   source: string;
+  agent_id: string | null;
+  role: string | null;
   tags: string[];
   created_at: string;
 }

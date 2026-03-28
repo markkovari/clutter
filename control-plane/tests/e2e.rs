@@ -734,6 +734,8 @@ async fn scenario_knowledge_limit_respected() {
                 &format!("auth detail {i}: the token is validated by middleware"),
                 &format!("task-{i}"),
                 &["auth"],
+                Some("agent-1"),
+                Some("assistant"),
             )
             .await
             .unwrap();

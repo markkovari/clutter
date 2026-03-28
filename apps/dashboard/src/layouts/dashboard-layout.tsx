@@ -126,6 +126,7 @@ export function DashboardLayout() {
               onClearConversation={realtime.clearAgentConversation}
             />
           )}
+          {mobileView === "knowledge" && <KnowledgeSearch />}
           {mobileView === "system" && (
             <ResourceMonitor metrics={realtime.resourceMetrics} isMobile={isMobile} />
           )}

@@ -768,7 +768,9 @@ async fn main() -> Result<()> {
                     tag,
                 } => {
                     let tags: Vec<&str> = tag.iter().map(|s| s.as_str()).collect();
-                    store.store_knowledge(&content, &source, &tags).await?;
+                    store
+                        .store_knowledge(&content, &source, &tags, None, None)
+                        .await?;
                     println!("Knowledge stored from source '{source}'");
                 }
             }
@@ -1168,7 +1170,13 @@ async fn agent_worker(
                     task.description, agent_id, branch
                 );
                 let _ = store
-                    .store_knowledge(&knowledge_content, &task_id, &["task", "success"])
+                    .store_knowledge(
+                        &knowledge_content,
+                        &task_id,
+                        &["task", "success"],
+                        Some(agent_id),
+                        Some("system"),
+                    )
                     .await;
             }
             Err(e) => {
@@ -1225,7 +1233,13 @@ async fn agent_worker(
                     task.description, agent_id, task.attempts, task.max_attempts, e
                 );
                 let _ = store
-                    .store_knowledge(&knowledge_content, &task_id, &["task", "failure"])
+                    .store_knowledge(
+                        &knowledge_content,
+                        &task_id,
+                        &["task", "failure"],
+                        Some(agent_id),
+                        Some("system"),
+                    )
                     .await;
             }
         }
