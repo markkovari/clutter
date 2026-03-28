@@ -8,9 +8,9 @@ use axum::{
     },
     http::StatusCode,
     response::{IntoResponse, Json},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::{cors::CorsLayer, services::ServeDir};
@@ -79,6 +79,9 @@ pub fn build_router_with_nats(
         .route("/api/events/failures", get(list_failures))
         .route("/api/knowledge", get(list_knowledge).post(create_knowledge))
         .route("/api/knowledge/search", get(search_knowledge))
+        .route("/api/knowledge/semantic", get(semantic_search))
+        .route("/api/knowledge/browse", get(browse_knowledge))
+        .route("/api/knowledge/:id", delete(delete_knowledge))
         .route("/api/projects", get(list_projects).post(create_project))
         .route(
             "/api/projects/:id",
@@ -598,6 +601,167 @@ async fn search_knowledge(
         .search_knowledge(&q.q, q.limit.unwrap_or(5))
         .await
         .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct SemanticQuery {
+    q: String,
+    limit: Option<usize>,
+}
+
+/// Semantic search — embeds the query via Ollama/OpenAI, then finds similar chunks.
+/// Falls back to keyword search if embedding fails or no vectors stored.
+async fn semantic_search(
+    State(state): State<AppState>,
+    Query(q): Query<SemanticQuery>,
+) -> Result<Json<Vec<crate::store::KnowledgeChunk>>, (StatusCode, String)> {
+    let limit = q.limit.unwrap_or(10);
+
+    // Try to embed the query
+    let ollama_url =
+        std::env::var("OLLAMA_URL").unwrap_or_else(|_| "http://localhost:11434".into());
+    let openai_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
+
+    let vector = embed_query(&q.q, &ollama_url, &openai_key).await;
+
+    match vector {
+        Some(v) => {
+            let results = state
+                .store
+                .search_knowledge_vector(&v, limit)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+            // If vector search returned results, use them; otherwise fall back
+            if results.is_empty() {
+                state
+                    .store
+                    .search_knowledge(&q.q, limit)
+                    .await
+                    .map(Json)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+            } else {
+                Ok(Json(results))
+            }
+        }
+        None => {
+            // No embedding available — fall back to keyword search
+            state
+                .store
+                .search_knowledge(&q.q, limit)
+                .await
+                .map(Json)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
+    }
+}
+
+/// Embed a query string via Ollama, falling back to OpenAI.
+async fn embed_query(text: &str, ollama_url: &str, openai_key: &str) -> Option<Vec<f32>> {
+    let client = reqwest::Client::new();
+
+    // Try Ollama first
+    if let Ok(resp) = client
+        .post(format!("{ollama_url}/api/embeddings"))
+        .json(&serde_json::json!({
+            "model": "nomic-embed-text",
+            "prompt": text,
+        }))
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.json::<serde_json::Value>().await {
+                if let Some(arr) = body.get("embedding").and_then(|e| e.as_array()) {
+                    let vec: Vec<f32> = arr
+                        .iter()
+                        .filter_map(|v| v.as_f64().map(|f| f as f32))
+                        .collect();
+                    if !vec.is_empty() {
+                        return Some(vec);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to OpenAI
+    if !openai_key.is_empty() {
+        if let Ok(resp) = client
+            .post("https://api.openai.com/v1/embeddings")
+            .header("Authorization", format!("Bearer {openai_key}"))
+            .json(&serde_json::json!({
+                "model": "text-embedding-3-small",
+                "input": text,
+            }))
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<serde_json::Value>().await {
+                    if let Some(arr) = body.pointer("/data/0/embedding").and_then(|e| e.as_array())
+                    {
+                        let vec: Vec<f32> = arr
+                            .iter()
+                            .filter_map(|v| v.as_f64().map(|f| f as f32))
+                            .collect();
+                        if !vec.is_empty() {
+                            return Some(vec);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[derive(Deserialize)]
+struct BrowseQuery {
+    agent_id: Option<String>,
+    role: Option<String>,
+    tag: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct BrowseResponse {
+    items: Vec<crate::store::KnowledgeChunk>,
+    total: usize,
+}
+
+async fn browse_knowledge(
+    State(state): State<AppState>,
+    Query(q): Query<BrowseQuery>,
+) -> Result<Json<BrowseResponse>, (StatusCode, String)> {
+    let (items, total) = state
+        .store
+        .list_knowledge_filtered(
+            q.agent_id.as_deref(),
+            q.role.as_deref(),
+            q.tag.as_deref(),
+            q.limit.unwrap_or(20),
+            q.offset.unwrap_or(0),
+        )
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(BrowseResponse { items, total }))
+}
+
+async fn delete_knowledge(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    state
+        .store
+        .delete_knowledge(&id)
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 

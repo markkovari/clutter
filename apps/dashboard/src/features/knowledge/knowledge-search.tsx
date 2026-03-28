@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Search, Bot, User, Terminal } from "lucide-react";
+import { Search, Bot, User, Terminal, Sparkles, Type } from "lucide-react";
 import { Button, Input, Card, CardContent, Badge } from "@clutter/ui";
 import { useKnowledgeSearch } from "@/hooks/use-knowledge";
 
@@ -16,7 +16,7 @@ function RoleIcon({ role }: { role: string | null }) {
 
 export function KnowledgeSearch() {
   const [query, setQuery] = useState("");
-  const { results, searching, searched, search } = useKnowledgeSearch();
+  const { results, searching, searched, search, mode } = useKnowledgeSearch();
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -41,6 +41,21 @@ export function KnowledgeSearch() {
         </Button>
       </form>
 
+      {searched && (
+        <div className="flex items-center gap-2 mb-3">
+          {mode === "semantic" ? (
+            <span className="inline-flex items-center gap-1 text-xs text-primary">
+              <Sparkles className="w-3 h-3" /> Semantic results
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+              <Type className="w-3 h-3" /> Keyword results
+            </span>
+          )}
+          <span className="text-xs text-muted-foreground">({results.length} found)</span>
+        </div>
+      )}
+
       {searched && results.length === 0 && (
         <p className="text-sm text-muted-foreground">No results found.</p>
       )}
@@ -54,7 +69,6 @@ export function KnowledgeSearch() {
                   {chunk.content}
                 </p>
                 <div className="mt-3 flex gap-2 flex-wrap items-center">
-                  {/* Role icon + agent */}
                   {chunk.agent_id && (
                     <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                       <RoleIcon role={chunk.role} />
@@ -69,15 +83,10 @@ export function KnowledgeSearch() {
                       {chunk.role}
                     </Badge>
                   )}
-                  {/* Source task */}
-                  <span className="text-xs text-muted-foreground">
-                    {chunk.source}
-                  </span>
-                  {/* Date */}
+                  <span className="text-xs text-muted-foreground">{chunk.source}</span>
                   <span className="text-xs text-muted-foreground">
                     {new Date(chunk.created_at).toLocaleDateString()}
                   </span>
-                  {/* Tags */}
                   {chunk.tags.map((tag) => (
                     <Badge key={tag} variant="default" className="text-[10px] px-1.5 py-0">
                       {tag}

@@ -58,6 +58,18 @@ export const api = {
   knowledge: {
     search: (q: string, limit = 10) =>
       json<KnowledgeChunk[]>(`/api/knowledge/search?q=${encodeURIComponent(q)}&limit=${limit}`),
+    semantic: (q: string, limit = 10) =>
+      json<KnowledgeChunk[]>(`/api/knowledge/semantic?q=${encodeURIComponent(q)}&limit=${limit}`),
+    browse: (params: { agent_id?: string; role?: string; tag?: string; limit?: number; offset?: number }) => {
+      const qs = new URLSearchParams();
+      if (params.agent_id) qs.set("agent_id", params.agent_id);
+      if (params.role) qs.set("role", params.role);
+      if (params.tag) qs.set("tag", params.tag);
+      if (params.limit) qs.set("limit", String(params.limit));
+      if (params.offset) qs.set("offset", String(params.offset));
+      return json<{ items: KnowledgeChunk[]; total: number }>(`/api/knowledge/browse?${qs}`);
+    },
+    delete: (id: string) => fetch(`${BASE}/api/knowledge/${id}`, { method: "DELETE" }),
   },
   agents: {
     kill: (id: string) => fetch(`${BASE}/api/agents/${id}/kill`, { method: "POST" }),
