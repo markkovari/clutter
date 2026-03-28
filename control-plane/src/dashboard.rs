@@ -431,7 +431,20 @@ async fn create_task(
     State(state): State<AppState>,
     Json(body): Json<CreateTaskBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let mut task = Task::new(body.description);
+    let desc = body.description.trim();
+    if desc.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "description must not be empty".to_string(),
+        ));
+    }
+    if desc.len() > 500 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "description must be under 500 characters".to_string(),
+        ));
+    }
+    let mut task = Task::new(desc.to_string());
     if let Some(url) = body.repo_url {
         task = task.with_repo(url);
     }

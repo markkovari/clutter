@@ -1208,3 +1208,73 @@ async fn scenario_task_tracks_attempts() {
     assert_eq!(claimed.attempts, 1, "first claim should set attempts=1");
     assert_eq!(claimed.max_attempts, 3);
 }
+
+// ── Scenario: Input validation on POST /api/tasks ───────────────────────────
+//
+// Feature: Task creation validation
+//   Scenario: Empty description is rejected
+//     When   I POST /api/tasks with an empty description
+//     Then   the response is 400 Bad Request
+//
+//   Scenario: Whitespace-only description is rejected
+//     When   I POST /api/tasks with a whitespace-only description
+//     Then   the response is 400 Bad Request
+//
+//   Scenario: Description over 500 characters is rejected
+//     When   I POST /api/tasks with a description longer than 500 chars
+//     Then   the response is 400 Bad Request
+//
+//   Scenario: Valid description at exactly 500 characters is accepted
+//     When   I POST /api/tasks with a 500-char description
+//     Then   the response is 200 OK
+
+#[tokio::test]
+async fn scenario_create_task_rejects_empty_description() {
+    let (base, _, _dir) = start_server().await;
+
+    let (status, _) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "empty description should be rejected");
+}
+
+#[tokio::test]
+async fn scenario_create_task_rejects_whitespace_only_description() {
+    let (base, _, _dir) = start_server().await;
+
+    let (status, _) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "   \t\n  " }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "whitespace-only description should be rejected");
+}
+
+#[tokio::test]
+async fn scenario_create_task_rejects_long_description() {
+    let (base, _, _dir) = start_server().await;
+
+    let long_desc = "a".repeat(501);
+    let (status, _) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": long_desc }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "501-char description should be rejected");
+}
+
+#[tokio::test]
+async fn scenario_create_task_accepts_max_length_description() {
+    let (base, _, _dir) = start_server().await;
+
+    let max_desc = "a".repeat(500);
+    let (status, body) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": max_desc }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "500-char description should be accepted");
+    assert!(body["id"].as_str().is_some(), "response should contain an id");
+}
