@@ -31,6 +31,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 // (integration tests run in a separate crate but share the same source)
 use clutter_control_plane::broadcast::new_broadcaster;
 use clutter_control_plane::dashboard;
+use clutter_control_plane::rate_limit::RateLimiter;
 use clutter_control_plane::store::EventStore;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -1206,4 +1207,207 @@ async fn scenario_task_tracks_attempts() {
     let claimed = store.claim_task("agent-r").await.unwrap().unwrap();
     assert_eq!(claimed.attempts, 1, "first claim should set attempts=1");
     assert_eq!(claimed.max_attempts, 3);
+}
+
+// ── Helper: start server with custom rate limiter ───────────────────────────
+
+async fn start_server_with_rate_limiter(
+    rate_limiter: RateLimiter,
+) -> (String, u16, tempfile::TempDir) {
+    let (store, dir) = EventStore::connect_temp()
+        .await
+        .expect("persistent SurrealDB");
+    let store = Arc::new(store);
+    let broadcaster = new_broadcaster();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind port");
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            dashboard::build_router_with_rate_limiter(store, broadcaster, rate_limiter),
+        )
+        .await
+        .unwrap();
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    (base, port, dir)
+}
+
+// ── Scenario 26: Rate limiting rejects excessive task creation ──────────────
+//
+// Feature: Rate limiting
+//   Scenario: Task creation is rate limited
+//     Given  a control plane with rate limit of 3 requests per 60s
+//     When   I create 3 tasks successfully
+//     And    I try to create a 4th task
+//     Then   the 4th request returns 429 Too Many Requests
+
+#[tokio::test]
+async fn scenario_rate_limit_rejects_excess_tasks() {
+    let limiter = RateLimiter::new(3, Duration::from_secs(60));
+    let (base, _, _dir) = start_server_with_rate_limiter(limiter).await;
+
+    // First 3 should succeed
+    for i in 0..3 {
+        let (status, body) = post_json(
+            &format!("{base}/api/tasks"),
+            serde_json::json!({ "description": format!("rate limit task {i}") }),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "request {i} should succeed within rate limit"
+        );
+        assert!(body["id"].as_str().is_some());
+    }
+
+    // 4th should be rejected
+    let (status, _body) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "rate limit task 3 - should fail" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "4th request should be rate limited"
+    );
+}
+
+// ── Scenario 27: Rate limit window expires and allows new requests ──────────
+//
+// Feature: Rate limiting
+//   Scenario: Requests are allowed again after the rate limit window expires
+//     Given  a control plane with rate limit of 1 request per 100ms
+//     When   I create 1 task (using up the limit)
+//     And    I wait for the window to expire
+//     Then   I can create another task
+
+#[tokio::test]
+async fn scenario_rate_limit_window_resets() {
+    let limiter = RateLimiter::new(1, Duration::from_millis(200));
+    let (base, _, _dir) = start_server_with_rate_limiter(limiter).await;
+
+    // First request succeeds
+    let (status, _) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "window test 1" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Immediate second request should fail
+    let (status, _) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "window test 2 - should fail" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // Wait for window to expire
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    // Now it should succeed again
+    let (status, _) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "window test 3 - should succeed" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+// ── Scenario 28: Rate limit shared between task endpoints ───────────────────
+//
+// Feature: Rate limiting
+//   Scenario: Both /api/tasks and /api/projects/:id/tasks share the same rate limit
+//     Given  a control plane with rate limit of 2 requests per 60s
+//     And    a project exists
+//     When   I create 1 task via POST /api/tasks
+//     And    I create 1 task via POST /api/projects/:id/tasks
+//     Then   a 3rd task creation via either endpoint returns 429
+
+#[tokio::test]
+async fn scenario_rate_limit_shared_across_task_endpoints() {
+    let limiter = RateLimiter::new(2, Duration::from_secs(60));
+    let (base, _, _dir) = start_server_with_rate_limiter(limiter).await;
+
+    // Create a project first
+    let (status, proj_body) = post_json(
+        &format!("{base}/api/projects"),
+        serde_json::json!({ "name": "test-proj", "repo_url": "https://github.com/test/repo" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let project_id = proj_body["id"].as_str().unwrap().to_string();
+
+    // 1st via /api/tasks
+    let (status, _) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "shared limit task 1" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 2nd via /api/projects/:id/tasks
+    let (status, _) = post_json(
+        &format!("{base}/api/projects/{project_id}/tasks"),
+        serde_json::json!({ "description": "shared limit task 2" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 3rd should be rejected regardless of endpoint
+    let (status, _) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "shared limit task 3 - should fail" }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "3rd request should be rate limited (shared across endpoints)"
+    );
+}
+
+// ── Scenario 29: Non-task endpoints are not rate limited ────────────────────
+//
+// Feature: Rate limiting
+//   Scenario: Rate limiting only applies to task creation, not reads
+//     Given  a control plane with rate limit of 1 task per 60s
+//     When   I create 1 task (using up the limit)
+//     Then   GET /api/tasks still returns 200
+//     And    GET /api/health still returns 200
+
+#[tokio::test]
+async fn scenario_rate_limit_does_not_affect_reads() {
+    let limiter = RateLimiter::new(1, Duration::from_secs(60));
+    let (base, _, _dir) = start_server_with_rate_limiter(limiter).await;
+
+    // Use up the rate limit
+    let (status, _) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "exhaust limit" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Task creation should be blocked
+    let (status, _) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "should fail" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    // But reads should still work
+    let (status, _) = get_json(&format!("{base}/api/tasks")).await;
+    assert_eq!(status, StatusCode::OK, "GET /api/tasks should not be rate limited");
+
+    let (status, _) = get_json(&format!("{base}/api/health")).await;
+    assert_eq!(status, StatusCode::OK, "GET /api/health should not be rate limited");
 }

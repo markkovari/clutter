@@ -8,6 +8,7 @@ pub mod events;
 pub mod k8s;
 pub mod nats;
 pub mod pr;
+pub mod rate_limit;
 pub mod resources;
 pub mod scaler;
 pub mod state;

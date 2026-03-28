@@ -1,9 +1,10 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::{
     Router,
     extract::{
-        Path, Query, State,
+        ConnectInfo, Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::StatusCode,
@@ -14,9 +15,10 @@ use serde::{Deserialize, Serialize};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::{cors::CorsLayer, services::ServeDir};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::broadcast::{Broadcaster, WsEvent};
+use crate::rate_limit::RateLimiter;
 use crate::resources::ResourceMonitor;
 use crate::store::EventStore;
 use crate::tasks::Task;
@@ -30,12 +32,24 @@ pub struct AppState {
     pub resource_monitor: Option<ResourceMonitor>,
     /// Container backend: "docker" or "k8s"
     pub backend: String,
+    /// Rate limiter for task creation endpoints
+    pub task_rate_limiter: RateLimiter,
 }
 
 #[allow(dead_code)]
 /// Build the Axum router — exposed for integration tests.
 pub fn build_router(store: Arc<EventStore>, broadcaster: Broadcaster) -> Router {
     build_router_with_nats(store, broadcaster, None, None)
+}
+
+/// Build the Axum router with a custom rate limiter — exposed for integration tests.
+#[allow(dead_code)]
+pub fn build_router_with_rate_limiter(
+    store: Arc<EventStore>,
+    broadcaster: Broadcaster,
+    rate_limiter: RateLimiter,
+) -> Router {
+    build_router_configured(store, broadcaster, None, None, "docker".into(), rate_limiter)
 }
 
 pub fn build_router_with_nats(
@@ -60,12 +74,31 @@ pub fn build_router_full(
     resource_monitor: Option<ResourceMonitor>,
     backend: String,
 ) -> Router {
+    build_router_configured(
+        store,
+        broadcaster,
+        nats_url,
+        resource_monitor,
+        backend,
+        RateLimiter::from_env(),
+    )
+}
+
+fn build_router_configured(
+    store: Arc<EventStore>,
+    broadcaster: Broadcaster,
+    nats_url: Option<String>,
+    resource_monitor: Option<ResourceMonitor>,
+    backend: String,
+    task_rate_limiter: RateLimiter,
+) -> Router {
     let state = AppState {
         store,
         broadcaster,
         nats_url,
         resource_monitor,
         backend,
+        task_rate_limiter,
     };
 
     // Serve static files from ./static if the directory exists, falling back
@@ -316,9 +349,22 @@ struct CreateProjectTaskBody {
 
 async fn create_project_task(
     State(state): State<AppState>,
+    connect_info: Option<ConnectInfo<std::net::SocketAddr>>,
     Path(project_id): Path<String>,
     Json(body): Json<CreateProjectTaskBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let ip = connect_info
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::from([127, 0, 0, 1]));
+
+    if let Err(retry_after) = state.task_rate_limiter.check(ip).await {
+        warn!(ip = %ip, retry_after, "project task creation rate limited");
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Rate limit exceeded. Try again in {retry_after}s."),
+        ));
+    }
+
     // Look up project to get repo_url
     let project = state
         .store
@@ -429,8 +475,21 @@ struct CreateTaskBody {
 
 async fn create_task(
     State(state): State<AppState>,
+    connect_info: Option<ConnectInfo<std::net::SocketAddr>>,
     Json(body): Json<CreateTaskBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let ip = connect_info
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::from([127, 0, 0, 1]));
+
+    if let Err(retry_after) = state.task_rate_limiter.check(ip).await {
+        warn!(ip = %ip, retry_after, "task creation rate limited");
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Rate limit exceeded. Try again in {retry_after}s."),
+        ));
+    }
+
     let mut task = Task::new(body.description);
     if let Some(url) = body.repo_url {
         task = task.with_repo(url);
