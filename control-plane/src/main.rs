@@ -8,6 +8,7 @@ mod k8s;
 mod nats;
 mod pr;
 mod resources;
+mod scaler;
 mod state;
 mod store;
 mod tasks;
@@ -178,10 +179,18 @@ enum Commands {
         #[arg(long, env = "NATS_URL")]
         nats_url: Option<String>,
 
-        /// Number of parallel agent workers to run against the task queue.
-        /// Set to 0 to run the API server only (no agents).
+        /// Number of parallel agent workers (fixed pool, no auto-scaling).
+        /// Set to 0 to use auto-scaling instead (see --min-agents/--max-agents).
         #[arg(long, env = "AGENT_POOL_SIZE", default_value = "0")]
         agents: usize,
+
+        /// Minimum agents for auto-scaler (0 = scale to zero when idle)
+        #[arg(long, env = "MIN_AGENTS", default_value = "0")]
+        min_agents: usize,
+
+        /// Maximum agents for auto-scaler (0 = auto-scaling disabled)
+        #[arg(long, env = "MAX_AGENTS", default_value = "0")]
+        max_agents: usize,
 
         /// Docker image for agent containers (required when --agents > 0)
         #[arg(long, env = "AGENT_IMAGE", default_value = "clutter-agent:latest")]
@@ -557,6 +566,8 @@ async fn main() -> Result<()> {
             surreal_pass,
             nats_url,
             agents: agent_count,
+            min_agents,
+            max_agents,
             image,
             volume,
             default_repo,
@@ -638,6 +649,12 @@ async fn main() -> Result<()> {
             // Save backend string for the serve call (before it moves into Arc)
             let backend_for_serve = backend.clone();
 
+            // Clone values for auto-scaler before they move into Arc for fixed pool
+            let image_for_scaler = image.clone();
+            let default_repo_for_scaler = default_repo.clone();
+            let volumes_for_scaler = volume.clone();
+            let base_branch_for_scaler = base_branch.clone();
+
             // Embedded agent pool — spawn workers that claim tasks and run containers
             if agent_count > 0 {
                 info!(agents = agent_count, image = %image, backend = %backend, "Starting embedded agent pool");
@@ -687,6 +704,34 @@ async fn main() -> Result<()> {
                         .await;
                     });
                 }
+            }
+
+            // Auto-scaler — if max_agents > 0 and agent_count == 0, use dynamic scaling
+            if max_agents > 0 && agent_count == 0 {
+                let scaler_config = scaler::ScalerConfig {
+                    min_agents,
+                    max_agents,
+                    image: image_for_scaler,
+                    backend: backend_for_serve.clone(),
+                    default_repo: default_repo_for_scaler,
+                    volumes: volumes_for_scaler,
+                    nats_url: nats_url
+                        .clone()
+                        .unwrap_or_else(|| "nats://localhost:4222".into()),
+                    base_branch: base_branch_for_scaler,
+                    control_plane_url: format!("http://127.0.0.1:{port}"),
+                    max_cpu_pct,
+                    poll_interval: Duration::from_secs(10),
+                };
+
+                let pool = scaler::AgentPool::new(
+                    scaler_config,
+                    Arc::clone(&store),
+                    broadcaster.clone(),
+                    resource_monitor.clone(),
+                );
+                tokio::spawn(pool.run_scaler());
+                info!(min = min_agents, max = max_agents, "Auto-scaler enabled");
             }
 
             dashboard::serve_with_backend(
@@ -1285,7 +1330,7 @@ async fn agent_worker(
 ///
 /// Net result: no `sleep` busy-poll — the loop only wakes when there's
 /// something to do.
-async fn poll_loop_swarm(
+pub(crate) async fn poll_loop_swarm(
     container: &AgentContainer,
     interval: Duration,
     agent_id: &str,
