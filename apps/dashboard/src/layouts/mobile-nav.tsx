@@ -1,6 +1,6 @@
 import { cn } from "@clutter/ui";
 
-export type MobileView = "tasks" | "agents" | "system" | "failures";
+export type MobileView = "tasks" | "agents" | "knowledge" | "system" | "failures";
 
 interface MobileNavProps {
   activeView: MobileView;
@@ -39,6 +39,7 @@ export function MobileNav({ activeView, agentCount, failureCount, onChangeView }
     <div className="fixed bottom-0 left-0 right-0 flex bg-background border-t z-40">
       <NavTab label="Tasks" active={activeView === "tasks"} onClick={() => onChangeView("tasks")} />
       <NavTab label="Agents" count={agentCount} active={activeView === "agents"} onClick={() => onChangeView("agents")} />
+      <NavTab label="Knowledge" active={activeView === "knowledge"} onClick={() => onChangeView("knowledge")} />
       <NavTab label="System" active={activeView === "system"} onClick={() => onChangeView("system")} />
       <NavTab label="Fails" count={failureCount} active={activeView === "failures"} onClick={() => onChangeView("failures")} />
     </div>

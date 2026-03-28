@@ -94,6 +94,8 @@ impl EventStore {
             "DEFINE TABLE IF NOT EXISTS knowledge SCHEMAFULL",
             "DEFINE FIELD IF NOT EXISTS content ON knowledge TYPE string",
             "DEFINE FIELD IF NOT EXISTS source ON knowledge TYPE string",
+            "DEFINE FIELD IF NOT EXISTS agent_id ON knowledge TYPE option<string>",
+            "DEFINE FIELD IF NOT EXISTS role ON knowledge TYPE option<string>",
             "DEFINE FIELD IF NOT EXISTS tags ON knowledge TYPE array<string>",
             "DEFINE FIELD IF NOT EXISTS tags.* ON knowledge TYPE string",
             "DEFINE FIELD IF NOT EXISTS created_at ON knowledge TYPE datetime",
@@ -558,18 +560,29 @@ impl EventStore {
     // ── Knowledge layer ───────────────────────────────────────────────────────
 
     /// Store a knowledge chunk (plain text, no embedding for now).
-    pub async fn store_knowledge(&self, content: &str, source: &str, tags: &[&str]) -> Result<()> {
+    pub async fn store_knowledge(
+        &self,
+        content: &str,
+        source: &str,
+        tags: &[&str],
+        agent_id: Option<&str>,
+        role: Option<&str>,
+    ) -> Result<()> {
         let tags_vec: Vec<String> = tags.iter().map(|s| s.to_string()).collect();
         self.db
             .query(
                 "CREATE knowledge SET
                     content = $content,
                     source = $source,
+                    agent_id = $agent_id,
+                    role = $role,
                     tags = $tags,
                     created_at = time::now()",
             )
             .bind(("content", content.to_string()))
             .bind(("source", source.to_string()))
+            .bind(("agent_id", agent_id.unwrap_or("").to_string()))
+            .bind(("role", role.unwrap_or("system").to_string()))
             .bind(("tags", tags_vec))
             .await
             .context("Failed to store knowledge")?;
@@ -611,23 +624,45 @@ impl EventStore {
         Ok(filtered)
     }
 
-    /// Search knowledge by keyword (simple CONTAINS search for Phase 3).
+    /// Search knowledge by keywords (case-insensitive, multi-word).
+    ///
+    /// All words in the query must appear in the content, source, agent_id, or tags.
+    /// Filtering is done in Rust to avoid SurrealDB CONTAINS case-sensitivity issues.
     pub async fn search_knowledge(&self, query: &str, limit: usize) -> Result<Vec<KnowledgeChunk>> {
+        // Fetch a generous batch and filter in Rust
+        let fetch_limit = limit * 20 + 200;
         let mut result = self
             .db
-            .query(
-                "SELECT * FROM knowledge WHERE content CONTAINS $query
-                 OR source CONTAINS $query
-                 ORDER BY created_at DESC LIMIT $limit",
-            )
-            .bind(("query", query.to_string()))
-            .bind(("limit", limit))
+            .query("SELECT * FROM knowledge ORDER BY created_at DESC LIMIT $limit")
+            .bind(("limit", fetch_limit))
             .await
             .context("Failed to search knowledge")?;
 
         let chunks: Vec<KnowledgeChunk> =
             result.take(0).context("Failed to deserialize knowledge")?;
-        Ok(chunks)
+
+        let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
+        if words.is_empty() {
+            return Ok(chunks.into_iter().take(limit).collect());
+        }
+
+        let filtered: Vec<KnowledgeChunk> = chunks
+            .into_iter()
+            .filter(|c| {
+                let haystack = format!(
+                    "{} {} {} {}",
+                    c.content,
+                    c.source,
+                    c.agent_id.as_deref().unwrap_or(""),
+                    c.tags.join(" "),
+                )
+                .to_lowercase();
+                words.iter().all(|w| haystack.contains(w.as_str()))
+            })
+            .take(limit)
+            .collect();
+
+        Ok(filtered)
     }
 }
 
@@ -635,6 +670,10 @@ impl EventStore {
 pub struct KnowledgeChunk {
     pub content: String,
     pub source: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
     pub tags: Vec<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -822,6 +861,8 @@ mod tests {
                 "NgRx reducers handle state transitions",
                 "task-1",
                 &["ngrx", "angular"],
+                Some("agent-1"),
+                Some("assistant"),
             )
             .await
             .unwrap();
@@ -830,6 +871,8 @@ mod tests {
                 "Angular components use dependency injection",
                 "task-2",
                 &["angular"],
+                Some("agent-2"),
+                Some("assistant"),
             )
             .await
             .unwrap();
@@ -848,6 +891,8 @@ mod tests {
                 "JWT tokens expire after 1h",
                 "task-auth",
                 &["auth", "security"],
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -856,6 +901,8 @@ mod tests {
                 "Helm deploy requires --wait",
                 "task-deploy",
                 &["deployment"],
+                None,
+                None,
             )
             .await
             .unwrap();

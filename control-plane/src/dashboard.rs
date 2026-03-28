@@ -548,6 +548,8 @@ struct CreateKnowledgeBody {
     content: String,
     source: String,
     tags: Option<Vec<String>>,
+    agent_id: Option<String>,
+    role: Option<String>,
 }
 
 async fn list_knowledge(
@@ -575,7 +577,13 @@ async fn create_knowledge(
         .collect();
     state
         .store
-        .store_knowledge(&body.content, &body.source, &tags)
+        .store_knowledge(
+            &body.content,
+            &body.source,
+            &tags,
+            body.agent_id.as_deref(),
+            body.role.as_deref(),
+        )
         .await
         .map(|_| StatusCode::CREATED)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
