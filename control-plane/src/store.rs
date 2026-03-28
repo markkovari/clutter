@@ -58,6 +58,17 @@ impl EventStore {
         Ok((Self { db }, dir))
     }
 
+    /// Run a lightweight query to verify the SurrealDB connection is alive.
+    pub async fn health_check(&self) -> Result<()> {
+        let mut res = self
+            .db
+            .query("RETURN 1")
+            .await
+            .context("SurrealDB health query failed")?;
+        let _val: Option<i32> = res.take(0).context("SurrealDB health query returned no result")?;
+        Ok(())
+    }
+
     async fn init_schema(db: &Surreal<Any>) -> Result<()> {
         // Execute each statement individually — multi-statement batches in SurrealDB
         // v2 return a response per statement; errors in later statements can be silently

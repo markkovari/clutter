@@ -122,6 +122,7 @@ pub fn build_router_full(
         .route("/api/stats", get(stats))
         .route("/api/cluster", get(cluster_info))
         .route("/api/health", get(health))
+        .route("/api/health/deep", get(health_deep))
         .nest_service("/", ServeDir::new(serve_dir))
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -887,6 +888,50 @@ async fn stats(
 
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status": "ok"}))
+}
+
+async fn health_deep(
+    State(state): State<AppState>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let surrealdb_ok = state.store.health_check().await.is_ok();
+
+    let nats_ok = if let Some(ref nats_url) = state.nats_url {
+        crate::nats::connect(nats_url).await.is_ok()
+    } else {
+        // NATS not configured — report as not configured rather than unhealthy
+        false
+    };
+
+    let nats_status = if state.nats_url.is_none() {
+        "not_configured"
+    } else if nats_ok {
+        "ok"
+    } else {
+        "error"
+    };
+
+    let overall = if surrealdb_ok && (nats_ok || state.nats_url.is_none()) {
+        "ok"
+    } else {
+        "degraded"
+    };
+
+    let status_code = if overall == "ok" {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    (
+        status_code,
+        Json(serde_json::json!({
+            "status": overall,
+            "services": {
+                "surrealdb": if surrealdb_ok { "ok" } else { "error" },
+                "nats": nats_status,
+            }
+        })),
+    )
 }
 
 async fn cluster_info(

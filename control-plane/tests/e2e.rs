@@ -1208,3 +1208,59 @@ async fn scenario_task_tracks_attempts() {
     assert_eq!(claimed.attempts, 1, "first claim should set attempts=1");
     assert_eq!(claimed.max_attempts, 3);
 }
+
+// ── Scenario 26: Deep health check reports service status ───────────────────
+//
+// Feature: Health checks
+//   Scenario: Deep health check returns SurrealDB and NATS status
+//     Given  a running control plane with SurrealDB but no NATS
+//     When   GET /api/health/deep
+//     Then   status is 200, surrealdb is "ok", nats is "not_configured"
+
+#[tokio::test]
+async fn scenario_health_deep_without_nats() {
+    let (base, _port, _dir) = start_server().await;
+
+    let (status, body) = get_json(&format!("{base}/api/health/deep")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["services"]["surrealdb"], "ok");
+    assert_eq!(body["services"]["nats"], "not_configured");
+}
+
+// ── Scenario 27: Deep health check with unreachable NATS ────────────────────
+//
+// Feature: Health checks
+//   Scenario: Deep health check reports degraded when NATS is unreachable
+//     Given  a running control plane configured with an invalid NATS URL
+//     When   GET /api/health/deep
+//     Then   status is 503, surrealdb is "ok", nats is "error"
+
+#[tokio::test]
+async fn scenario_health_deep_with_bad_nats() {
+    let (store, _dir) = EventStore::connect_temp().await.expect("persistent SurrealDB");
+    let store = Arc::new(store);
+    let broadcaster = new_broadcaster();
+
+    let router = dashboard::build_router_with_nats(
+        store,
+        broadcaster,
+        Some("nats://127.0.0.1:1".into()), // unreachable NATS
+        None,
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind port");
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let (status, body) = get_json(&format!("{base}/api/health/deep")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["status"], "degraded");
+    assert_eq!(body["services"]["surrealdb"], "ok");
+    assert_eq!(body["services"]["nats"], "error");
+}
