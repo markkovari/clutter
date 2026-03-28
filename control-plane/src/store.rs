@@ -664,10 +664,93 @@ impl EventStore {
 
         Ok(filtered)
     }
+
+    /// Semantic vector search — finds chunks whose embeddings are closest to the query vector.
+    /// Falls back to keyword search if no results (e.g. no embeddings stored yet).
+    pub async fn search_knowledge_vector(
+        &self,
+        query_vector: &[f32],
+        limit: usize,
+    ) -> Result<Vec<KnowledgeChunk>> {
+        // SurrealDB v2 vector search: use vector::similarity::cosine
+        let vector_json = serde_json::to_string(query_vector)?;
+        let query = format!(
+            "SELECT *, vector::similarity::cosine(embedding, {vector_json}) AS score \
+             FROM knowledge \
+             WHERE embedding IS NOT NONE \
+             ORDER BY score DESC \
+             LIMIT {limit}"
+        );
+        let mut result = self
+            .db
+            .query(&query)
+            .await
+            .context("Vector search failed")?;
+        let chunks: Vec<KnowledgeChunk> = result.take(0).unwrap_or_default();
+        Ok(chunks)
+    }
+
+    /// List knowledge with optional filters for the browser UI.
+    pub async fn list_knowledge_filtered(
+        &self,
+        agent_id: Option<&str>,
+        role: Option<&str>,
+        tag: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<KnowledgeChunk>, usize)> {
+        // Fetch all and filter in Rust (SurrealDB kv-mem has limited WHERE support)
+        let fetch_limit = (limit + offset) * 10 + 500;
+        let mut result = self
+            .db
+            .query("SELECT * FROM knowledge ORDER BY created_at DESC LIMIT $limit")
+            .bind(("limit", fetch_limit))
+            .await
+            .context("Failed to list knowledge")?;
+        let all: Vec<KnowledgeChunk> = result.take(0).unwrap_or_default();
+
+        let filtered: Vec<KnowledgeChunk> = all
+            .into_iter()
+            .filter(|c| {
+                if let Some(a) = agent_id {
+                    if c.agent_id.as_deref() != Some(a) {
+                        return false;
+                    }
+                }
+                if let Some(r) = role {
+                    if c.role.as_deref() != Some(r) {
+                        return false;
+                    }
+                }
+                if let Some(t) = tag {
+                    if !c.tags.iter().any(|s| s == t) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+
+        let total = filtered.len();
+        let page = filtered.into_iter().skip(offset).take(limit).collect();
+        Ok((page, total))
+    }
+
+    /// Delete a knowledge chunk by its SurrealDB record ID.
+    pub async fn delete_knowledge(&self, id: &str) -> Result<()> {
+        self.db
+            .query("DELETE $id")
+            .bind(("id", surrealdb::sql::Thing::from(("knowledge", id))))
+            .await
+            .context("Failed to delete knowledge")?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KnowledgeChunk {
+    #[serde(default)]
+    pub id: Option<surrealdb::sql::Thing>,
     pub content: String,
     pub source: String,
     #[serde(default)]

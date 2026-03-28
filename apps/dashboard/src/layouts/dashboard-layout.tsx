@@ -15,7 +15,7 @@ import { ProjectSwitcher } from "@/features/projects/project-switcher";
 import { ProjectTasks } from "@/features/projects/project-tasks";
 import { TaskDetail } from "@/features/tasks/task-detail";
 import { AgentPanel } from "@/features/agents/agent-panel";
-import { KnowledgeSearch } from "@/features/knowledge/knowledge-search";
+import { KnowledgePage } from "@/features/knowledge/knowledge-page";
 import { ResourceMonitor } from "@/features/resources/resource-monitor";
 import { FailureList } from "@/features/failures/failure-list";
 
@@ -126,7 +126,7 @@ export function DashboardLayout() {
               onClearConversation={realtime.clearAgentConversation}
             />
           )}
-          {mobileView === "knowledge" && <KnowledgeSearch />}
+          {mobileView === "knowledge" && <KnowledgePage />}
           {mobileView === "system" && (
             <ResourceMonitor metrics={realtime.resourceMetrics} isMobile={isMobile} />
           )}
@@ -165,10 +165,15 @@ export function DashboardLayout() {
             <ResourceMonitor metrics={realtime.resourceMetrics} isMobile={isMobile} />
           </div>
 
-          <div className="grid grid-cols-2 gap-6 mb-8">
-            <KnowledgeSearch />
-            {failures.length > 0 ? <FailureList failures={failures} /> : <div />}
+          <div className="mb-8">
+            <KnowledgePage />
           </div>
+
+          {failures.length > 0 && (
+            <div className="mb-8">
+              <FailureList failures={failures} />
+            </div>
+          )}
         </>
       )}
 
