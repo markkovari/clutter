@@ -4,17 +4,23 @@ Run multiple Claude sessions in parallel — each with its own isolated K8s name
 
 ## Architecture Overview
 
-```
-Control Plane (Rust / Axum)
-├── Task Queue (SurrealDB)
-├── Event Bus (NATS JetStream)
-├── Knowledge Layer (SurrealDB + vector embeddings)
-├── Dashboard (React + WebSocket)
-├── K8s Namespace Provisioner (kube-rs)
-└── Agent Pods (airgapped K8s namespaces)
-    ├── Agent 1 — clone → build → helm test → claude fix → PR
-    ├── Agent 2 — (same loop, different task)
-    └── Agent N
+```mermaid
+graph TD
+    subgraph CP["Control Plane (Rust / Axum)"]
+        TQ["Task Queue (SurrealDB)"]
+        EB["Event Bus (NATS JetStream)"]
+        KL["Knowledge Layer (SurrealDB + vector embeddings)"]
+        DASH["Dashboard (React + WebSocket)"]
+        K8S["K8s Namespace Provisioner (kube-rs)"]
+    end
+
+    subgraph Agents["Agent Pods (airgapped K8s namespaces)"]
+        A1["Agent 1: clone → build → helm test → claude fix → PR"]
+        A2["Agent 2: same loop, different task"]
+        AN["Agent N"]
+    end
+
+    CP --> Agents
 ```
 
 ## Tech Stack

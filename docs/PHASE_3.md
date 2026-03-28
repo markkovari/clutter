@@ -35,19 +35,20 @@
 
 Full autonomous loop in `agent-runner.sh`:
 
-```
-clone repo
-  └─ query knowledge layer (pre-context)
-      └─ docker build
-          └─ for i in 1..MAX_RETRIES:
-              ├─ helm upgrade --install --wait
-              ├─ helm test --logs
-              ├─ if passed → break
-              └─ claude fix (--print, --max-turns 20)
-                  └─ docker rebuild
-      └─ git commit + push
-      └─ gh pr create
-      └─ PATCH /api/tasks/:id  (reports PR URL to control plane)
+```mermaid
+flowchart TD
+    A[clone repo] --> B[query knowledge layer]
+    B --> C[docker build]
+    C --> D{"for i in 1..MAX_RETRIES"}
+    D --> E[helm upgrade --install --wait]
+    E --> F[helm test --logs]
+    F -->|passed| G[git commit + push]
+    F -->|failed| H["claude fix (--print, --max-turns 20)"]
+    H --> I[docker rebuild]
+    I --> D
+    D -->|MAX_RETRIES exhausted| G
+    G --> J[gh pr create]
+    J --> K["PATCH /api/tasks/:id (reports PR URL)"]
 ```
 
 Each conversation turn is streamed to:
@@ -82,21 +83,25 @@ React + Vite, served via nginx. WebSocket to `/ws` for live events:
 
 ## K8s isolation model
 
-```
-┌─────────────────────────────────────────────┐
-│  clutter-system namespace                    │
-│  control-plane  NATS  SurrealDB  embedder    │
-└──────────────────┬──────────────────────────┘
-                   │ provisions
-      ┌────────────┴──────────────┐
-      │                           │
-┌─────▼─────────┐        ┌────────▼──────────┐
-│  clutter-agent-1        │  clutter-agent-2  │
-│  NetworkPolicy:         │  NetworkPolicy:   │
-│  deny all except        │  deny all except  │
-│  kube-dns + HTTPS +     │  kube-dns + HTTPS │
-│  clutter-system         │  + clutter-system │
-└─────────────────┘       └───────────────────┘
+```mermaid
+graph TD
+    subgraph SYS["clutter-system namespace"]
+        CP[control-plane]
+        NATS[NATS]
+        SDB[SurrealDB]
+        EMB[embedder]
+    end
+
+    SYS -->|provisions| A1
+    SYS -->|provisions| A2
+
+    subgraph A1["clutter-agent-1"]
+        A1NP["NetworkPolicy: deny all except<br/>kube-dns + HTTPS + clutter-system"]
+    end
+
+    subgraph A2["clutter-agent-2"]
+        A2NP["NetworkPolicy: deny all except<br/>kube-dns + HTTPS + clutter-system"]
+    end
 ```
 
 Each agent namespace has a dedicated ServiceAccount + Role limited to pods, deployments, services, configmaps, jobs, persistentvolumeclaims.

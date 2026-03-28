@@ -40,27 +40,25 @@ See [the issue tracked in PHASE_3](./PHASE_3.md) — this is being addressed nex
 
 ### Multi-node cluster
 
-```
-Single OrbStack K8s
-    └─► k3s on Mac Mini M4 (primary)
-            └─► worker nodes joined via Tailscale mesh
-                    ├─ MacBook Pro M2 Max
-                    └─ Raspberry Pi 5 (CI overflow)
+```mermaid
+graph TD
+    A[Single OrbStack K8s] --> B["k3s on Mac Mini M4 (primary)"]
+    B --> C[worker nodes joined via Tailscale mesh]
+    C --> D[MacBook Pro M2 Max]
+    C --> E["Raspberry Pi 5 (CI overflow)"]
 ```
 
 HPA on embedder deployment based on NATS queue depth (custom metrics via KEDA).
 
 ## Migration path
 
-```
-Phase 1-2          Phase 3              Phase 4
-──────────         ──────────           ──────────
-Docker local       OrbStack K8s         k3s multi-node
-File state         NATS + SurrealDB     HPA + KEDA
-Manual poll        Event-driven WS      Resource-aware + KEDA
-No cache           Named volumes        Shared PVC cache
-Plain env          ConfigMap + Secret   Vault / ESO
-```
+| | Phase 1-2 | Phase 3 | Phase 4 |
+|---|---|---|---|
+| **Infra** | Docker local | OrbStack K8s | k3s multi-node |
+| **State** | File state | NATS + SurrealDB | HPA + KEDA |
+| **Updates** | Manual poll | Event-driven WS | Resource-aware + KEDA |
+| **Cache** | No cache | Named volumes | Shared PVC cache |
+| **Config** | Plain env | ConfigMap + Secret | Vault / ESO |
 
 ## Definition of done
 
