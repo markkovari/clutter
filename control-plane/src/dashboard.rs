@@ -110,6 +110,12 @@ pub fn build_router_full(
             "/api/projects/:id/tasks",
             get(list_project_tasks).post(create_project_task),
         )
+        .route("/api/projects/:id/stats", get(project_stats))
+        .route(
+            "/api/projects/:id/templates",
+            get(list_templates).post(create_template),
+        )
+        .route("/api/templates/:id", delete(delete_template))
         .route("/api/conversation", post(ingest_conversation))
         .route("/api/agents/:id/kill", post(kill_agent))
         .route("/api/metrics", get(metrics))
@@ -343,6 +349,63 @@ async fn create_project_task(
     }
 
     Ok(Json(serde_json::json!({"id": id})))
+}
+
+async fn project_stats(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<Json<crate::store::ProjectStats>, (StatusCode, String)> {
+    state
+        .store
+        .get_project_stats(&project_id)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+// ── Task templates ───────────────────────────────────────────────────────────
+
+async fn list_templates(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+) -> Result<Json<Vec<crate::store::TaskTemplate>>, (StatusCode, String)> {
+    state
+        .store
+        .list_templates(&project_id)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct CreateTemplateBody {
+    name: String,
+    description: String,
+}
+
+async fn create_template(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    Json(body): Json<CreateTemplateBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    state
+        .store
+        .create_template(&project_id, &body.name, &body.description)
+        .await
+        .map(|_| StatusCode::CREATED)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn delete_template(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    state
+        .store
+        .delete_template(&id)
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 // ── Tasks ─────────────────────────────────────────────────────────────────────
@@ -593,6 +656,8 @@ struct CreateKnowledgeBody {
     tags: Option<Vec<String>>,
     agent_id: Option<String>,
     role: Option<String>,
+    project_id: Option<String>,
+    task_id: Option<String>,
 }
 
 async fn list_knowledge(
@@ -626,6 +691,8 @@ async fn create_knowledge(
             &tags,
             body.agent_id.as_deref(),
             body.role.as_deref(),
+            body.project_id.as_deref(),
+            body.task_id.as_deref(),
         )
         .await
         .map(|_| StatusCode::CREATED)

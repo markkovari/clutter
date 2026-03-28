@@ -57,7 +57,26 @@ export interface KnowledgeChunk {
   source: string;
   agent_id: string | null;
   role: string | null;
+  project_id: string | null;
+  task_id: string | null;
   tags: string[];
+  created_at: string;
+}
+
+export interface ProjectStats {
+  tasks_total: number;
+  tasks_open: number;
+  tasks_active: number;
+  tasks_done: number;
+  tasks_failed: number;
+  knowledge_count: number;
+}
+
+export interface TaskTemplate {
+  id?: { tb: string; id: { String: string } } | string;
+  project_id: string;
+  name: string;
+  description: string;
   created_at: string;
 }
 
