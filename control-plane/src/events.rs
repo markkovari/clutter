@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 /// Event published by agents to NATS and stored in SurrealDB.
 /// Matches the Phase 2 event schema from PHASE_2.md.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
 pub struct PipelineEvent {
     pub agent_id: String,
     pub task_id: String,
@@ -14,7 +14,7 @@ pub struct PipelineEvent {
     pub timestamp: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EventStatus {
     Started,

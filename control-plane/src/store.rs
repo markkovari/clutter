@@ -888,9 +888,10 @@ impl EventStore {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct KnowledgeChunk {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     pub id: Option<surrealdb::sql::Thing>,
     /// Knowledge type: "build_recipe", "error_fix", "convention", "task_summary"
     #[serde(default)]
@@ -909,7 +910,7 @@ pub struct KnowledgeChunk {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ProjectStats {
     pub tasks_total: u32,
     pub tasks_open: u32,
@@ -919,9 +920,10 @@ pub struct ProjectStats {
     pub knowledge_count: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TaskTemplate {
     #[serde(default)]
+    #[schema(value_type = Option<String>)]
     pub id: Option<surrealdb::sql::Thing>,
     pub project_id: String,
     pub name: String,
@@ -929,7 +931,7 @@ pub struct TaskTemplate {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Stats {
     pub tasks_total: u32,
     pub tasks_open: u32,
