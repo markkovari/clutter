@@ -52,8 +52,11 @@ export interface SystemLogEvent {
   lines: string[];
 }
 
+export type KnowledgeKind = "build_recipe" | "error_fix" | "convention" | "task_summary";
+
 export interface KnowledgeChunk {
   id?: { tb: string; id: { String: string } } | string;
+  kind: KnowledgeKind | null;
   content: string;
   source: string;
   agent_id: string | null;

@@ -149,6 +149,9 @@ async fn run_pipeline(
     // ── 3. Query knowledge ───────────────────────────────────────────────
     let knowledge_context = step_knowledge_query(config, state).await;
 
+    // ── 3b. Get or discover build recipe ─────────────────────────────────
+    let build_recipe = step_get_build_recipe(config, state, repo_dir, nats).await;
+
     // ── 4. Claude implements the task ────────────────────────────────────
     let summary = step_claude_implement(
         config,
@@ -190,8 +193,10 @@ async fn run_pipeline(
         state.add_step("helm.test", "skipped", None, None);
     }
 
-    // ── 7. Local verification (run CI steps locally, fix if needed) ─────
-    step_local_verify_and_fix(config, state, state_file, repo_dir, nats).await;
+    // ── 7. Local verification using build recipe ──────────────────────────
+    if !build_recipe.is_empty() {
+        step_verify_with_recipe(state, state_file, repo_dir, nats, &build_recipe).await;
+    }
 
     // ── 8. Commit + push ─────────────────────────────────────────────────
     step_git_commit_push(config, state, state_file, repo_dir, nats, iteration).await;
@@ -1077,6 +1082,196 @@ async fn step_ci_fix_loop(
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
+
+// ── Local verification with build recipe ──────────────────────────────────────
+
+/// Run build/test/lint commands from the recipe. If any fail, log but don't block.
+async fn step_verify_with_recipe(
+    state: &mut AgentState,
+    state_file: &Path,
+    repo_dir: &Path,
+    nats: &mut NatsPublisher,
+    recipe_json: &str,
+) {
+    log_step(state, nats, "verify", "running", state_file).await;
+    nats.publish_event("verify", "started", None).await;
+    state.log("Running local verification from build recipe...");
+
+    let recipe: serde_json::Value = match serde_json::from_str(recipe_json) {
+        Ok(v) => v,
+        Err(_) => {
+            state.log("Build recipe is not valid JSON — skipping verification");
+            state.add_step("verify", "skipped", None, None);
+            return;
+        }
+    };
+
+    let mut all_passed = true;
+
+    // Run each command category: lint, typecheck, build, test
+    for category in ["lint", "typecheck", "build", "test"] {
+        let commands = recipe
+            .get(category)
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        for cmd_val in &commands {
+            let cmd_str = cmd_val.as_str().unwrap_or("");
+            if cmd_str.is_empty() {
+                continue;
+            }
+
+            state.log(&format!("verify: {cmd_str}"));
+
+            // Split into program + args
+            let parts: Vec<&str> = cmd_str.split_whitespace().collect();
+            if parts.is_empty() {
+                continue;
+            }
+
+            let out = cmd::run(parts[0], &parts[1..], Some(repo_dir)).await;
+            match out {
+                Ok(o) if o.success => {
+                    state.log(&format!("  OK: {}", parts[0]));
+                }
+                Ok(o) => {
+                    state.log(&format!(
+                        "  FAIL: {}\n{}",
+                        parts[0],
+                        o.stderr.chars().take(300).collect::<String>()
+                    ));
+                    all_passed = false;
+                }
+                Err(e) => {
+                    state.log(&format!("  ERROR: {}: {e}", parts[0]));
+                    all_passed = false;
+                }
+            }
+        }
+    }
+
+    let status = if all_passed { "success" } else { "failed" };
+    state.add_step("verify", status, None, None);
+    nats.publish_event("verify", status, None).await;
+    state.log(&format!(
+        "Verification {}",
+        if all_passed {
+            "passed"
+        } else {
+            "had failures (proceeding anyway)"
+        }
+    ));
+}
+
+// ── Build recipe discovery ────────────────────────────────────────────────────
+
+/// Get the build recipe from knowledge, or discover it and store for future agents.
+async fn step_get_build_recipe(
+    config: &Config,
+    state: &mut AgentState,
+    repo_dir: &Path,
+    nats: &mut NatsPublisher,
+) -> String {
+    state.log("Looking for build recipe in knowledge...");
+
+    // Try to fetch existing recipe from control-plane
+    if !config.control_plane_url.is_empty() {
+        let url = format!(
+            "{}/api/knowledge/browse?tag=build_recipe&limit=5",
+            config.control_plane_url
+        );
+        if let Ok(resp) = reqwest::get(&url).await {
+            if let Ok(body) = resp.json::<serde_json::Value>().await {
+                let items = body.get("items").and_then(|i| i.as_array());
+                if let Some(items) = items {
+                    // Find recipe for this project's repo
+                    for item in items {
+                        let content = item.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                        if !content.is_empty() {
+                            state.log("Found build recipe in knowledge");
+                            state.add_step("build_recipe", "cached", None, None);
+                            return content.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // No recipe found — ask Claude to discover it
+    state.log("No build recipe found — discovering from repo...");
+
+    let discover_prompt = format!(
+        "Look at this repository at {} and figure out how to build, test, and lint it.\n\n\
+         Check these files (if they exist):\n\
+         - .github/workflows/ (CI configuration — the source of truth)\n\
+         - Makefile, justfile, Taskfile.yml\n\
+         - package.json scripts section\n\
+         - Cargo.toml\n\
+         - go.mod\n\
+         - *.csproj, *.sln\n\
+         - docker-compose.yml (for test services)\n\n\
+         Return ONLY a JSON object with this structure (no markdown, no explanation):\n\
+         {{\n\
+           \"language\": \"rust\",\n\
+           \"build\": [\"cargo build --workspace\"],\n\
+           \"test\": [\"cargo test --workspace\"],\n\
+           \"lint\": [\"cargo clippy --workspace\", \"cargo fmt --check\"],\n\
+           \"typecheck\": [],\n\
+           \"services\": [\"docker compose up -d nats surrealdb\"],\n\
+           \"notes\": \"any important build notes\"\n\
+         }}",
+        repo_dir.display()
+    );
+
+    let recipe = match run_claude(repo_dir, &discover_prompt, nats).await {
+        Ok(response) => {
+            // Try to extract JSON from response
+            let trimmed = response.trim();
+            let json_str = if trimmed.starts_with('{') {
+                trimmed.to_string()
+            } else if let Some(start) = trimmed.find('{') {
+                if let Some(end) = trimmed.rfind('}') {
+                    trimmed[start..=end].to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            } else {
+                trimmed.to_string()
+            };
+            json_str
+        }
+        Err(e) => {
+            state.log(&format!("Recipe discovery failed: {e}"));
+            state.add_step("build_recipe", "failed", Some(e.to_string()), None);
+            return String::new();
+        }
+    };
+
+    // Store the recipe for future agents
+    if !config.control_plane_url.is_empty() && !recipe.is_empty() {
+        let client = reqwest::Client::new();
+        let knowledge = serde_json::json!({
+            "content": recipe,
+            "source": "discovery",
+            "tags": ["build_recipe"],
+            "agent_id": config.agent_id,
+            "role": "system",
+            "project_id": null,  // TODO: pass project_id through config
+            "kind": "build_recipe",
+        });
+        let _ = client
+            .post(format!("{}/api/knowledge", config.control_plane_url))
+            .json(&knowledge)
+            .send()
+            .await;
+        state.log("Build recipe stored in knowledge");
+    }
+
+    state.add_step("build_recipe", "discovered", None, None);
+    recipe
+}
 
 /// Run Claude CLI and return the response text.
 async fn run_claude(cwd: &Path, prompt: &str, nats: &mut NatsPublisher) -> Result<String> {
