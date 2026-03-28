@@ -1,0 +1,160 @@
+# Cluster Setup & Node Management
+
+## Overview
+
+Clutter runs agents in containers (Docker or Kubernetes). Each agent gets its own isolated environment with Claude Code, SSH keys, and GitHub CLI auth — all propagated from the host that runs the control-plane.
+
+## Backends
+
+### Docker (default)
+
+Agents run as Docker containers on the same host as the control-plane. No cluster setup needed.
+
+```bash
+./clutter-control-plane serve --port 3001 --agents 2 --backend docker --image clutter-agent:latest
+```
+
+**Credential flow:**
+1. Control-plane reads `~/.claude/` and `~/.claude.json` from the host
+2. Claude OAuth token is extracted from macOS Keychain (`Claude Code-credentials`)
+3. SSH config is rewritten to strip macOS-only directives (`UseKeychain`, `AddKeysToAgent`)
+4. `GH_TOKEN` is extracted via `gh auth token`
+5. All credentials are bind-mounted into the container
+
+### Kubernetes
+
+Agents run as K8s Jobs with per-agent namespace isolation.
+
+```bash
+./clutter-control-plane serve --port 3001 --agents 4 --backend k8s --image clutter-agent:latest
+```
+
+**Requirements:**
+- A running K8s cluster accessible via `~/.kube/config`
+- `metrics-server` installed (for dashboard resource monitoring)
+- The `clutter-agent:latest` image available to the cluster (local registry or pre-pulled)
+
+## Adding Nodes to K8s
+
+### OrbStack (local dev)
+
+OrbStack provides a single-node K8s cluster out of the box. No extra nodes needed for local development.
+
+### Cloud (production)
+
+For multi-node clusters, add worker nodes through your cloud provider:
+
+```bash
+# Example: add a node pool to an existing GKE cluster
+gcloud container node-pools create agent-pool \
+  --cluster=clutter \
+  --num-nodes=3 \
+  --machine-type=e2-standard-4 \
+  --spot
+
+# Example: add nodes to an EKS cluster
+eksctl create nodegroup \
+  --cluster=clutter \
+  --name=agent-nodes \
+  --node-type=m5.xlarge \
+  --nodes=3 \
+  --nodes-min=1 \
+  --nodes-max=10
+```
+
+### Bare metal / on-premise
+
+Join nodes to the cluster using `kubeadm`:
+
+```bash
+# On the control-plane node, generate a join token:
+kubeadm token create --print-join-command
+
+# On the new worker node, run the output:
+kubeadm join <control-plane-ip>:6443 --token <token> --discovery-token-ca-cert-hash sha256:<hash>
+```
+
+### Metrics server
+
+Install metrics-server so the dashboard shows node/pod resource usage:
+
+```bash
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+
+# For local clusters (OrbStack, minikube, kind), add --kubelet-insecure-tls:
+kubectl patch deployment metrics-server -n kube-system \
+  --type='json' \
+  -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+```
+
+## Credential Propagation
+
+### How credentials flow to agent containers
+
+```
+Host machine
+  ~/.claude/                → bind-mount → /home/agent/.claude/
+  ~/.claude.json            → bind-mount → /home/agent/.claude.json
+  macOS Keychain            → extract    → /home/agent/.claude/.credentials.json
+  ~/.ssh/                   → bind-mount → /home/agent/.ssh-host/ (read-only)
+  ~/.ssh/config             → rewrite    → /home/agent/.ssh/config (macOS directives stripped)
+  ~/.kube/config            → bind-mount → /home/agent/.kube/config (read-only)
+  ~/.config/gh/             → bind-mount → /home/agent/.config/gh/ (read-only)
+  gh auth token             → env var    → GH_TOKEN
+  $ANTHROPIC_API_KEY        → env var    → ANTHROPIC_API_KEY (if set)
+```
+
+### Docker backend specifics
+
+- Credentials are bind-mounted directly from the host filesystem
+- The control-plane process must have access to all credential paths
+- Docker socket (`/var/run/docker.sock`) is mounted so agents can build images
+
+### K8s backend specifics
+
+- The control-plane creates a K8s Secret with `ANTHROPIC_API_KEY` and `GIT_TOKEN`
+- A ConfigMap holds non-sensitive config (`AGENT_ID`, `TASK_ID`, `REPO_URL`, etc.)
+- Agent pods reference these via `envFrom` in the Helm chart
+- SSH keys and Claude auth are mounted as host-path volumes from the control-plane node
+- Per-agent namespaces have NetworkPolicies:
+  - **Ingress**: only intra-namespace
+  - **Egress**: kube-dns + clutter-system namespace + internet (HTTPS), private IPs blocked
+
+### What agents need
+
+| Credential | Purpose | Required? |
+|------------|---------|-----------|
+| Claude OAuth / API key | Running Claude Code | Yes |
+| SSH key | Git clone/push via SSH | Yes (for private repos) |
+| GH_TOKEN | Creating PRs via `gh` CLI | Recommended |
+| kubeconfig | Agent kubectl/helm access | Optional |
+
+### Refreshing credentials
+
+- **Claude OAuth**: Tokens auto-refresh. If the token expires, re-authenticate on the host with `claude` and restart the control-plane.
+- **SSH keys**: Static files. Rotate by replacing the key on the host and restarting.
+- **GH_TOKEN**: Extracted fresh on each container start via `gh auth token`.
+- **ANTHROPIC_API_KEY**: Set as an env var on the control-plane process. Update by restarting with the new key.
+
+## Agent Scheduling
+
+The dashboard shows **schedulable agent slots** calculated as:
+
+```
+slots = min(total_cpu / 500m, total_memory / 512Mi) - running_agents
+```
+
+Default agent resource requirements:
+- **CPU**: 500 millicores (0.5 core)
+- **Memory**: 512 MB
+
+These are conservative defaults. Actual Claude Code usage is bursty — mostly idle during API calls, CPU-intensive during tool execution.
+
+## Monitoring
+
+The dashboard `/api/cluster` endpoint returns:
+- Node count, status, CPU/memory capacity and allocatable
+- Running agent jobs with status and task assignment
+- Calculated schedulable slots
+
+When `--backend k8s`, the resource monitor queries the K8s metrics API (`metrics.k8s.io/v1beta1`) for real-time CPU/memory from nodes and agent pods.

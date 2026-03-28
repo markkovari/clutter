@@ -17,6 +17,7 @@ import { TaskDetail } from "@/features/tasks/task-detail";
 import { AgentPanel } from "@/features/agents/agent-panel";
 import { KnowledgePage } from "@/features/knowledge/knowledge-page";
 import { ResourceMonitor } from "@/features/resources/resource-monitor";
+import { ClusterPanel } from "@/features/cluster/cluster-panel";
 import { FailureList } from "@/features/failures/failure-list";
 
 export function DashboardLayout() {
@@ -128,7 +129,12 @@ export function DashboardLayout() {
           )}
           {mobileView === "knowledge" && <KnowledgePage />}
           {mobileView === "system" && (
-            <ResourceMonitor metrics={realtime.resourceMetrics} isMobile={isMobile} />
+            <>
+              <ClusterPanel />
+              <div className="mt-4">
+                <ResourceMonitor metrics={realtime.resourceMetrics} isMobile={isMobile} />
+              </div>
+            </>
           )}
           {mobileView === "failures" && <FailureList failures={failures} />}
         </>
@@ -160,7 +166,11 @@ export function DashboardLayout() {
             </div>
           )}
 
-          {/* Bottom row: resources, knowledge, failures */}
+          {/* Cluster + resources */}
+          <div className="mb-8">
+            <ClusterPanel />
+          </div>
+
           <div className="mb-8">
             <ResourceMonitor metrics={realtime.resourceMetrics} isMobile={isMobile} />
           </div>

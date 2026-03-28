@@ -1,4 +1,5 @@
 mod broadcast;
+mod cluster;
 mod conflicts;
 mod dashboard;
 mod docker;
@@ -634,6 +635,9 @@ async fn main() -> Result<()> {
                 metrics_backend,
             );
 
+            // Save backend string for the serve call (before it moves into Arc)
+            let backend_for_serve = backend.clone();
+
             // Embedded agent pool — spawn workers that claim tasks and run containers
             if agent_count > 0 {
                 info!(agents = agent_count, image = %image, backend = %backend, "Starting embedded agent pool");
@@ -685,7 +689,15 @@ async fn main() -> Result<()> {
                 }
             }
 
-            dashboard::serve(store, broadcaster, port, nats_url, Some(resource_monitor)).await
+            dashboard::serve_with_backend(
+                store,
+                broadcaster,
+                port,
+                nats_url,
+                Some(resource_monitor),
+                backend_for_serve,
+            )
+            .await
         }
 
         // ── Phase 3: task queue management ────────────────────────────────────

@@ -84,6 +84,43 @@ export type WsEvent =
   | ({ type: "system_log" } & SystemLogEvent)
   | ({ type: "resource_metrics" } & ResourceMetricsEvent);
 
+export interface ClusterInfo {
+  backend: string;
+  nodes: ClusterNode[];
+  totals: ClusterTotals;
+  agents: ClusterAgent[];
+  schedulable_slots: number;
+}
+
+export interface ClusterNode {
+  name: string;
+  status: string;
+  cpu_capacity: number;
+  cpu_allocatable: number;
+  memory_capacity_mb: number;
+  memory_allocatable_mb: number;
+  roles: string[];
+  version: string;
+}
+
+export interface ClusterTotals {
+  node_count: number;
+  nodes_ready: number;
+  cpu_capacity: number;
+  cpu_allocatable: number;
+  memory_capacity_mb: number;
+  memory_allocatable_mb: number;
+}
+
+export interface ClusterAgent {
+  name: string;
+  namespace: string;
+  status: string;
+  agent_id: string;
+  task_id: string;
+  started_at: string | null;
+}
+
 export type TaskStatus = Task["status"];
 
 export interface TaskCounts {
