@@ -5,8 +5,9 @@ docs/
 features/
 test-repo/
 helm/
-apps/
-packages/
 embedder/
+node_modules/
+dist/
+.turbo/
 ruvector.db
 .ruvector/
