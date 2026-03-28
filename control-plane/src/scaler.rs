@@ -31,6 +31,8 @@ pub struct ScalerConfig {
     pub control_plane_url: String,
     pub max_cpu_pct: u64,
     pub poll_interval: Duration,
+    pub instance_id: String,
+    pub task_fuel_mins: u64,
 }
 
 /// Tracks a running agent worker.
@@ -78,7 +80,7 @@ impl AgentPool {
     /// Spawn a new agent worker. Returns the agent ID.
     pub async fn spawn_agent(self: &Arc<Self>) -> String {
         let mut next = self.next_id.lock().await;
-        let agent_id = format!("agent-{}", *next);
+        let agent_id = format!("{}-agent-{}", self.config.instance_id, *next);
         *next += 1;
         drop(next);
 
@@ -383,11 +385,26 @@ async fn scalable_agent_worker(
             .await
             {
                 Ok(container) => {
-                    let exit_code = container.wait_for_exit().await.unwrap_or(1);
-                    let result = if exit_code == 0 {
-                        Ok(())
+                    // Fuel system: kill container if it exceeds task_fuel_mins
+                    let result = if config.task_fuel_mins > 0 {
+                        let fuel = Duration::from_secs(config.task_fuel_mins * 60);
+                        tokio::select! {
+                            exit = container.wait_for_exit() => {
+                                let code = exit.unwrap_or(1);
+                                if code == 0 { Ok(()) } else { Err(anyhow::anyhow!("Container exited with code {code}")) }
+                            }
+                            _ = tokio::time::sleep(fuel) => {
+                                warn!(agent = %agent_id, task = %task_id, fuel_mins = config.task_fuel_mins, "Task ran out of fuel — killing");
+                                Err(anyhow::anyhow!("Task exceeded fuel limit ({} min)", config.task_fuel_mins))
+                            }
+                        }
                     } else {
-                        Err(anyhow::anyhow!("Container exited with code {exit_code}"))
+                        let code = container.wait_for_exit().await.unwrap_or(1);
+                        if code == 0 {
+                            Ok(())
+                        } else {
+                            Err(anyhow::anyhow!("Container exited with code {code}"))
+                        }
                     };
                     let _ = container.cleanup().await;
                     result

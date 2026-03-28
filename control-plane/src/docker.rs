@@ -153,7 +153,12 @@ impl AgentContainer {
         // Extract Claude OAuth credentials from macOS Keychain and mount as
         // .credentials.json so Claude can authenticate inside the container.
         if let Ok(output) = std::process::Command::new("security")
-            .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+            .args([
+                "find-generic-password",
+                "-s",
+                "Claude Code-credentials",
+                "-w",
+            ])
             .output()
         {
             if output.status.success() {

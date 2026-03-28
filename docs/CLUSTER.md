@@ -200,6 +200,44 @@ Default agent resource requirements:
 
 These are conservative defaults. Actual Claude Code usage is bursty — mostly idle during API calls, CPU-intensive during tool execution.
 
+## Multi-Instance Deployment
+
+Run the control-plane on multiple machines. Each instance manages its own agents while sharing the task queue via SurrealDB and events via NATS.
+
+```bash
+# Machine A (picur)
+./clutter-control-plane serve \
+  --instance-id picur \
+  --surreal-url ws://shared-surreal:8000 \
+  --nats-url nats://shared-nats:4222 \
+  --min-agents 1 --max-agents 3
+
+# Machine B (bobocat)
+./clutter-control-plane serve \
+  --instance-id bobocat \
+  --surreal-url ws://shared-surreal:8000 \
+  --nats-url nats://shared-nats:4222 \
+  --min-agents 0 --max-agents 5
+```
+
+How it works:
+- **Task claiming is atomic** — SurrealDB `WHERE status = 'open'` prevents double-claiming across instances
+- **Each instance scales independently** — picur has max 3, bobocat has max 5 = 8 total agents
+- **Agent IDs include instance ID** — `picur-agent-1`, `bobocat-agent-2` for traceability
+- **Orphan cleanup on restart** — each instance cleans up its own stale containers on startup
+- **Events flow through NATS** — all instances see all agent events, dashboards on any instance show everything
+
+## Task Fuel System
+
+Each task has a wall-clock time limit to prevent runaway agents:
+
+```bash
+./clutter-control-plane serve --task-fuel-mins 15  # kill agents after 15 min (default)
+./clutter-control-plane serve --task-fuel-mins 0   # unlimited (not recommended)
+```
+
+When fuel runs out, the container is killed and the task is requeued for retry (if attempts remain).
+
 ## Monitoring
 
 The dashboard `/api/cluster` endpoint returns:
