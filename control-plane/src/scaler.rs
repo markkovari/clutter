@@ -299,6 +299,14 @@ async fn scalable_agent_worker(
 
         info!(agent = %agent_id, task = %task_id, desc = %task.description, "Claimed task");
 
+        // Broadcast agent status so the dashboard shows it
+        let _ = broadcaster.send(crate::broadcast::WsEvent::AgentStatus {
+            agent_id: agent_id.to_string(),
+            status: "running".to_string(),
+            iteration: 0,
+            current_step: Some(task.description.chars().take(60).collect()),
+        });
+
         // Build environment
         let docker_nats = config
             .nats_url
@@ -393,6 +401,14 @@ async fn scalable_agent_worker(
         };
 
         tracker.lock().await.remove(agent_id);
+
+        // Broadcast idle status
+        let _ = broadcaster.send(crate::broadcast::WsEvent::AgentStatus {
+            agent_id: agent_id.to_string(),
+            status: "idle".to_string(),
+            iteration: 0,
+            current_step: None,
+        });
 
         match poll_result {
             Ok(()) => {
