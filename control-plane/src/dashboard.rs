@@ -1422,45 +1422,41 @@ async fn health_deep(State(state): State<AppState>) -> (StatusCode, Json<DeepHea
                 // Publish+subscribe round-trip test
                 let subject = "health.ping";
                 match client.subscribe(subject).await {
-                    Ok(mut sub) => {
-                        match client.publish(subject, "pong".into()).await {
-                            Ok(()) => match client.flush().await {
-                                Ok(()) => {
-                                    match tokio::time::timeout(
-                                        std::time::Duration::from_secs(3),
-                                        sub.next(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(Some(_)) => ServiceCheck {
-                                            status: "ok".into(),
-                                            error: None,
-                                        },
-                                        Ok(None) => ServiceCheck {
-                                            status: "error".into(),
-                                            error: Some(
-                                                "subscription ended unexpectedly".into(),
-                                            ),
-                                        },
-                                        Err(_) => ServiceCheck {
-                                            status: "error".into(),
-                                            error: Some(
-                                                "publish+subscribe round-trip timed out".into(),
-                                            ),
-                                        },
-                                    }
+                    Ok(mut sub) => match client.publish(subject, "pong".into()).await {
+                        Ok(()) => match client.flush().await {
+                            Ok(()) => {
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(3),
+                                    sub.next(),
+                                )
+                                .await
+                                {
+                                    Ok(Some(_)) => ServiceCheck {
+                                        status: "ok".into(),
+                                        error: None,
+                                    },
+                                    Ok(None) => ServiceCheck {
+                                        status: "error".into(),
+                                        error: Some("subscription ended unexpectedly".into()),
+                                    },
+                                    Err(_) => ServiceCheck {
+                                        status: "error".into(),
+                                        error: Some(
+                                            "publish+subscribe round-trip timed out".into(),
+                                        ),
+                                    },
                                 }
-                                Err(e) => ServiceCheck {
-                                    status: "error".into(),
-                                    error: Some(format!("NATS flush failed: {e}")),
-                                },
-                            },
+                            }
                             Err(e) => ServiceCheck {
                                 status: "error".into(),
-                                error: Some(format!("NATS publish failed: {e}")),
+                                error: Some(format!("NATS flush failed: {e}")),
                             },
-                        }
-                    }
+                        },
+                        Err(e) => ServiceCheck {
+                            status: "error".into(),
+                            error: Some(format!("NATS publish failed: {e}")),
+                        },
+                    },
                     Err(e) => ServiceCheck {
                         status: "error".into(),
                         error: Some(format!("NATS subscribe failed: {e}")),

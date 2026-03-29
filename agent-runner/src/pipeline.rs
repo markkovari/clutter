@@ -1362,7 +1362,7 @@ async fn step_get_build_recipe(
         Ok(response) => {
             // Try to extract JSON from response
             let trimmed = response.trim();
-            let json_str = if trimmed.starts_with('{') {
+            if trimmed.starts_with('{') {
                 trimmed.to_string()
             } else if let Some(start) = trimmed.find('{') {
                 if let Some(end) = trimmed.rfind('}') {
@@ -1372,8 +1372,7 @@ async fn step_get_build_recipe(
                 }
             } else {
                 trimmed.to_string()
-            };
-            json_str
+            }
         }
         Err(e) => {
             state.log(&format!("Recipe discovery failed: {e}"));
