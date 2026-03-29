@@ -854,67 +854,6 @@ async fn step_report(config: &Config, summary: &str, pr_url: &str) {
         .await;
 }
 
-// ── Local verification before push ───────────────────────────────────────────
-
-/// Have Claude read the CI config and run the same checks locally.
-/// If checks fail, Claude fixes them before we push.
-async fn step_local_verify_and_fix(
-    _config: &Config,
-    state: &mut AgentState,
-    state_file: &Path,
-    repo_dir: &Path,
-    nats: &mut NatsPublisher,
-) {
-    const MAX_FIX_ROUNDS: u32 = 3;
-
-    log_step(state, nats, "verify", "running", state_file).await;
-    nats.publish_event("verify", "started", None).await;
-    state.log("Running local verification (CI steps)...");
-
-    let verify_prompt = "\
-Read the CI configuration in .github/workflows/ and run the SAME checks locally. \
-Do NOT skip any step that CI would run. Typical steps include: \
-formatting checks, linting, type checking, compilation, and tests. \
-\n\n\
-Run each check command. If any fail, fix the code and re-run until all pass. \
-Do NOT modify the CI config itself — fix the code to pass the existing CI. \
-\n\n\
-Report which checks you ran and their results.";
-
-    for round in 1..=MAX_FIX_ROUNDS {
-        state.log(&format!("Verify round {round}/{MAX_FIX_ROUNDS}"));
-
-        match run_claude(repo_dir, verify_prompt, nats).await {
-            Ok(response) => {
-                // Check if Claude reported all passing
-                let lower = response.to_lowercase();
-                if lower.contains("all pass")
-                    || lower.contains("all checks pass")
-                    || (lower.contains("success") && !lower.contains("fail"))
-                {
-                    state.add_step("verify", "success", None, None);
-                    nats.publish_event("verify", "success", None).await;
-                    state.log("Local verification passed");
-                    return;
-                }
-
-                if round < MAX_FIX_ROUNDS {
-                    state.log("Verify found issues — Claude is fixing...");
-                } else {
-                    state.log("Verify issues remain after max fix rounds — proceeding anyway");
-                }
-            }
-            Err(e) => {
-                state.log(&format!("Verify failed: {e}"));
-                break;
-            }
-        }
-    }
-
-    state.add_step("verify", "done", None, None);
-    nats.publish_event("verify", "done", None).await;
-}
-
 // ── CI check + fix loop ─────────────────────────────────────────────────────
 
 /// After PR creation, wait for CI checks and fix if they fail.
@@ -1314,18 +1253,18 @@ async fn step_get_build_recipe(
             "{}/api/knowledge/browse?tag=build_recipe&limit=5",
             config.control_plane_url
         );
-        if let Ok(resp) = reqwest::get(&url).await {
-            if let Ok(body) = resp.json::<serde_json::Value>().await {
-                let items = body.get("items").and_then(|i| i.as_array());
-                if let Some(items) = items {
-                    // Find recipe for this project's repo
-                    for item in items {
-                        let content = item.get("content").and_then(|c| c.as_str()).unwrap_or("");
-                        if !content.is_empty() {
-                            state.log("Found build recipe in knowledge");
-                            state.add_step("build_recipe", "cached", None, None);
-                            return content.to_string();
-                        }
+        if let Ok(resp) = reqwest::get(&url).await
+            && let Ok(body) = resp.json::<serde_json::Value>().await
+        {
+            let items = body.get("items").and_then(|i| i.as_array());
+            if let Some(items) = items {
+                // Find recipe for this project's repo
+                for item in items {
+                    let content = item.get("content").and_then(|c| c.as_str()).unwrap_or("");
+                    if !content.is_empty() {
+                        state.log("Found build recipe in knowledge");
+                        state.add_step("build_recipe", "cached", None, None);
+                        return content.to_string();
                     }
                 }
             }

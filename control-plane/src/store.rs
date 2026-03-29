@@ -599,20 +599,16 @@ impl EventStore {
 
     // ── Knowledge layer ───────────────────────────────────────────────────────
 
-    /// Store a knowledge chunk with optional project/task context.
-    /// `kind`: "build_recipe", "error_fix", "convention", "task_summary", or None for legacy.
-    pub async fn store_knowledge(
-        &self,
-        content: &str,
-        source: &str,
-        tags: &[&str],
-        agent_id: Option<&str>,
-        role: Option<&str>,
-        project_id: Option<&str>,
-        task_id: Option<&str>,
-        kind: Option<&str>,
-    ) -> Result<()> {
-        let tags_vec: Vec<String> = tags.iter().map(|s| s.to_string()).collect();
+    /// Store a knowledge chunk.
+    pub async fn store_knowledge(&self, input: &KnowledgeInput) -> Result<()> {
+        let tags_vec: Vec<String> = input.tags.iter().map(|s| s.to_string()).collect();
+        let content = &input.content;
+        let source = &input.source;
+        let kind = input.kind.as_deref().unwrap_or("");
+        let agent_id = input.agent_id.as_deref().unwrap_or("");
+        let role = input.role.as_deref().unwrap_or("system");
+        let project_id = input.project_id.as_deref().unwrap_or("");
+        let task_id = input.task_id.as_deref().unwrap_or("");
         self.db
             .query(
                 "CREATE knowledge SET
@@ -627,12 +623,12 @@ impl EventStore {
                     created_at = time::now()",
             )
             .bind(("content", content.to_string()))
-            .bind(("kind", kind.unwrap_or("").to_string()))
+            .bind(("kind", kind.to_string()))
             .bind(("source", source.to_string()))
-            .bind(("agent_id", agent_id.unwrap_or("").to_string()))
-            .bind(("role", role.unwrap_or("system").to_string()))
-            .bind(("project_id", project_id.unwrap_or("").to_string()))
-            .bind(("task_id", task_id.unwrap_or("").to_string()))
+            .bind(("agent_id", agent_id.to_string()))
+            .bind(("role", role.to_string()))
+            .bind(("project_id", project_id.to_string()))
+            .bind(("task_id", task_id.to_string()))
             .bind(("tags", tags_vec))
             .await
             .context("Failed to store knowledge")?;
@@ -762,20 +758,20 @@ impl EventStore {
         let filtered: Vec<KnowledgeChunk> = all
             .into_iter()
             .filter(|c| {
-                if let Some(a) = agent_id {
-                    if c.agent_id.as_deref() != Some(a) {
-                        return false;
-                    }
+                if let Some(a) = agent_id
+                    && c.agent_id.as_deref() != Some(a)
+                {
+                    return false;
                 }
-                if let Some(r) = role {
-                    if c.role.as_deref() != Some(r) {
-                        return false;
-                    }
+                if let Some(r) = role
+                    && c.role.as_deref() != Some(r)
+                {
+                    return false;
                 }
-                if let Some(t) = tag {
-                    if !c.tags.iter().any(|s| s == t) {
-                        return false;
-                    }
+                if let Some(t) = tag
+                    && !c.tags.iter().any(|s| s == t)
+                {
+                    return false;
                 }
                 true
             })
@@ -794,28 +790,6 @@ impl EventStore {
             .await
             .context("Failed to delete knowledge")?;
         Ok(())
-    }
-
-    /// Query knowledge by kind and project (e.g., get the build recipe for a project).
-    /// Returns the most recent match.
-    pub async fn get_knowledge_by_kind(
-        &self,
-        kind: &str,
-        project_id: Option<&str>,
-    ) -> Result<Option<KnowledgeChunk>> {
-        let fetch_limit = 100usize;
-        let mut result = self
-            .db
-            .query("SELECT * FROM knowledge ORDER BY created_at DESC LIMIT $limit")
-            .bind(("limit", fetch_limit))
-            .await
-            .context("Failed to query knowledge")?;
-        let all: Vec<KnowledgeChunk> = result.take(0).unwrap_or_default();
-
-        Ok(all.into_iter().find(|k| {
-            k.kind.as_deref() == Some(kind)
-                && (project_id.is_none() || k.project_id.as_deref() == project_id)
-        }))
     }
 
     // ── Project stats ────────────────────────────────────────────────────────
@@ -852,7 +826,7 @@ impl EventStore {
             .count() as u32;
 
         let total_duration: u32 = tasks.iter().map(|t| t.duration_secs).sum();
-        let avg_duration = if done > 0 { total_duration / done } else { 0 };
+        let avg_duration = total_duration.checked_div(done).unwrap_or(0);
 
         Ok(ProjectStats {
             tasks_total: tasks.len() as u32,
@@ -912,6 +886,59 @@ impl EventStore {
             .await
             .context("Failed to delete template")?;
         Ok(())
+    }
+}
+
+/// Builder for creating knowledge entries. Avoids 9-param function signatures.
+#[derive(Default)]
+pub struct KnowledgeInput {
+    pub content: String,
+    pub source: String,
+    pub tags: Vec<String>,
+    pub agent_id: Option<String>,
+    pub role: Option<String>,
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub kind: Option<String>,
+}
+
+impl KnowledgeInput {
+    pub fn new(content: impl Into<String>, source: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            source: source.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn tags(mut self, tags: &[&str]) -> Self {
+        self.tags = tags.iter().map(|s| s.to_string()).collect();
+        self
+    }
+
+    pub fn agent(mut self, id: &str) -> Self {
+        self.agent_id = Some(id.to_string());
+        self
+    }
+
+    pub fn role(mut self, r: &str) -> Self {
+        self.role = Some(r.to_string());
+        self
+    }
+
+    pub fn project(mut self, id: &str) -> Self {
+        self.project_id = Some(id.to_string());
+        self
+    }
+
+    pub fn task(mut self, id: &str) -> Self {
+        self.task_id = Some(id.to_string());
+        self
+    }
+
+    pub fn kind(mut self, k: &str) -> Self {
+        self.kind = Some(k.to_string());
+        self
     }
 }
 
@@ -1140,27 +1167,19 @@ mod tests {
 
         store
             .store_knowledge(
-                "NgRx reducers handle state transitions",
-                "task-1",
-                &["ngrx", "angular"],
-                Some("agent-1"),
-                Some("assistant"),
-                None,
-                None,
-                None,
+                &KnowledgeInput::new("NgRx reducers handle state transitions", "task-1")
+                    .tags(&["ngrx", "angular"])
+                    .agent("agent-1")
+                    .role("assistant"),
             )
             .await
             .unwrap();
         store
             .store_knowledge(
-                "Angular components use dependency injection",
-                "task-2",
-                &["angular"],
-                Some("agent-2"),
-                Some("assistant"),
-                None,
-                None,
-                None,
+                &KnowledgeInput::new("Angular components use dependency injection", "task-2")
+                    .tags(&["angular"])
+                    .agent("agent-2")
+                    .role("assistant"),
             )
             .await
             .unwrap();
@@ -1176,27 +1195,15 @@ mod tests {
 
         store
             .store_knowledge(
-                "JWT tokens expire after 1h",
-                "task-auth",
-                &["auth", "security"],
-                None,
-                None,
-                None,
-                None,
-                None,
+                &KnowledgeInput::new("JWT tokens expire after 1h", "task-auth")
+                    .tags(&["auth", "security"]),
             )
             .await
             .unwrap();
         store
             .store_knowledge(
-                "Helm deploy requires --wait",
-                "task-deploy",
-                &["deployment"],
-                None,
-                None,
-                None,
-                None,
-                None,
+                &KnowledgeInput::new("Helm deploy requires --wait", "task-deploy")
+                    .tags(&["deployment"]),
             )
             .await
             .unwrap();

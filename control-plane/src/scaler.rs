@@ -334,10 +334,10 @@ async fn scalable_agent_worker(
         if task.max_turns > 0 {
             env_extra.push(format!("MAX_TURNS={}", task.max_turns));
         }
-        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-            if !key.is_empty() {
-                env_extra.push(format!("ANTHROPIC_API_KEY={key}"));
-            }
+        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
+            && !key.is_empty()
+        {
+            env_extra.push(format!("ANTHROPIC_API_KEY={key}"));
         }
         if let Ok(output) = std::process::Command::new("gh")
             .args(["auth", "token"])
@@ -426,18 +426,16 @@ async fn scalable_agent_worker(
                     "Task '{}' completed by {}. Branch: {}",
                     task.description, agent_id, branch
                 );
-                let _ = store
-                    .store_knowledge(
-                        &knowledge_content,
-                        &task_id,
-                        &["task", "success"],
-                        Some(agent_id),
-                        Some("system"),
-                        task.project_id.as_deref(),
-                        Some(&task_id),
-                        Some("task_summary"),
-                    )
-                    .await;
+                let mut ki = crate::store::KnowledgeInput::new(&knowledge_content, &task_id)
+                    .tags(&["task", "success"])
+                    .agent(agent_id)
+                    .role("system")
+                    .task(&task_id)
+                    .kind("task_summary");
+                if let Some(ref pid) = task.project_id {
+                    ki = ki.project(pid);
+                }
+                let _ = store.store_knowledge(&ki).await;
                 let _ = store
                     .complete_task(&task_id, Some("Pipeline completed"), Some(&branch), None)
                     .await;
@@ -453,16 +451,19 @@ async fn scalable_agent_worker(
                 let knowledge_content =
                     format!("Task '{}' FAILED on {}: {e}", task.description, agent_id);
                 let _ = store
-                    .store_knowledge(
-                        &knowledge_content,
-                        &task_id,
-                        &["task", "failure"],
-                        Some(agent_id),
-                        Some("system"),
-                        task.project_id.as_deref(),
-                        Some(&task_id),
-                        Some("task_summary"),
-                    )
+                    .store_knowledge(&{
+                        let mut ki =
+                            crate::store::KnowledgeInput::new(&knowledge_content, &task_id)
+                                .tags(&["task", "failure"])
+                                .agent(agent_id)
+                                .role("system")
+                                .task(&task_id)
+                                .kind("task_summary");
+                        if let Some(ref pid) = task.project_id {
+                            ki = ki.project(pid);
+                        }
+                        ki
+                    })
                     .await;
 
                 if task.attempts < task.max_attempts {

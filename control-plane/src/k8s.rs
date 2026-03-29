@@ -56,10 +56,10 @@ fn read_dir_files(path: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
         if name.ends_with(".sock") || name.starts_with("agent") || name == "environment" {
             continue;
         }
-        if let Ok(data) = std::fs::read(entry.path()) {
-            if data.len() <= 100_000 {
-                map.insert(name, data);
-            }
+        if let Ok(data) = std::fs::read(entry.path())
+            && data.len() <= 100_000
+        {
+            map.insert(name, data);
         }
     }
     map
