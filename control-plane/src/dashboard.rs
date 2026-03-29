@@ -1423,8 +1423,7 @@ async fn health_deep(State(state): State<AppState>) -> (StatusCode, Json<DeepHea
                 let subject = "health.ping";
                 match client.subscribe(subject).await {
                     Ok(mut sub) => {
-                        let payload: bytes::Bytes = "pong".into();
-                        match client.publish(subject, payload).await {
+                        match client.publish(subject, "pong".into()).await {
                             Ok(()) => match client.flush().await {
                                 Ok(()) => {
                                     match tokio::time::timeout(
