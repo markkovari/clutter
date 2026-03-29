@@ -18,6 +18,7 @@ use tower_http::{cors::CorsLayer, services::ServeDir};
 use tracing::info;
 use utoipa::OpenApi;
 
+use crate::alerting::AlertEngine;
 use crate::broadcast::{Broadcaster, WsEvent};
 use crate::resources::ResourceMonitor;
 use crate::store::EventStore;
@@ -47,6 +48,8 @@ pub struct AppState {
     pub backend: String,
     /// Instant when the server started (for uptime calculation).
     pub started_at: Instant,
+    /// Alert engine for recent fired alerts.
+    pub alert_engine: Option<AlertEngine>,
 }
 
 // ── OpenAPI specification ────────────────────────────────────────────────────
@@ -74,7 +77,7 @@ pub struct AppState {
         crate::tasks::Task, crate::tasks::TaskStatus, crate::tasks::Project,
         crate::events::PipelineEvent, crate::events::EventStatus,
         crate::store::KnowledgeChunk, crate::store::ProjectStats,
-        crate::store::TaskTemplate, crate::store::Stats,
+        crate::store::TaskTemplate, crate::store::Stats, crate::store::FailureStage,
         crate::cluster::ClusterInfo, crate::cluster::NodeInfo,
         crate::cluster::ClusterTotals, crate::cluster::AgentJobInfo,
         crate::resources::MetricsSnapshot, crate::resources::SystemMetrics,
@@ -115,6 +118,7 @@ pub fn build_router_with_nats(
         nats_url,
         resource_monitor,
         "docker".into(),
+        None,
     )
 }
 
@@ -124,6 +128,7 @@ pub fn build_router_full(
     nats_url: Option<String>,
     resource_monitor: Option<ResourceMonitor>,
     backend: String,
+    alert_engine: Option<AlertEngine>,
 ) -> Router {
     let state = AppState {
         store,
@@ -132,6 +137,7 @@ pub fn build_router_full(
         resource_monitor,
         backend,
         started_at: Instant::now(),
+        alert_engine,
     };
 
     // Serve static files from ./static if the directory exists, falling back
@@ -184,6 +190,7 @@ pub fn build_router_full(
         .route("/api/templates/:id", delete(delete_template))
         .route("/api/conversation", post(ingest_conversation))
         .route("/api/agents/:id/kill", post(kill_agent))
+        .route("/api/alerts", get(list_alerts))
         .route("/api/metrics", get(metrics))
         .route("/api/stats", get(stats))
         .route("/api/cluster", get(cluster_info))
@@ -202,8 +209,16 @@ pub async fn serve_with_backend(
     nats_url: Option<String>,
     resource_monitor: Option<ResourceMonitor>,
     backend: String,
+    alert_engine: Option<AlertEngine>,
 ) -> anyhow::Result<()> {
-    let app = build_router_full(store, broadcaster, nats_url, resource_monitor, backend);
+    let app = build_router_full(
+        store,
+        broadcaster,
+        nats_url,
+        resource_monitor,
+        backend,
+        alert_engine,
+    );
 
     let addr = format!("0.0.0.0:{port}");
     info!(addr = %addr, "Dashboard API + WebSocket listening");
@@ -1578,6 +1593,19 @@ async fn metrics(
         StatusCode::SERVICE_UNAVAILABLE,
         "No metrics available yet".to_string(),
     ))
+}
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+
+/// List recent fired alerts from the in-memory ring buffer.
+async fn list_alerts(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::alerting::Alert>>, (StatusCode, String)> {
+    let engine = state.alert_engine.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Alert engine not enabled".to_string(),
+    ))?;
+    Ok(Json(engine.recent_alerts().await))
 }
 
 // ── Agent kill ───────────────────────────────────────────────────────────────

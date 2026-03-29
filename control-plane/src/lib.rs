@@ -1,5 +1,6 @@
 // Public API for integration tests
 pub use clutter_core;
+pub mod alerting;
 pub mod broadcast;
 pub mod cluster;
 pub mod conflicts;

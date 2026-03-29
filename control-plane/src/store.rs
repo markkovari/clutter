@@ -257,6 +257,16 @@ impl EventStore {
             .map(|k| k.len() as u32)
             .unwrap_or(0);
 
+        let success_rate_24h = self.success_rate_24h().await.unwrap_or(0.0);
+        let avg_duration_secs = self.avg_duration_secs().await.unwrap_or(0.0);
+        let failure_stages = self
+            .failure_stage_breakdown()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(stage, count)| FailureStage { stage, count })
+            .collect();
+
         Ok(Stats {
             tasks_total: tasks.len() as u32,
             tasks_open: open,
@@ -267,6 +277,9 @@ impl EventStore {
             events_total,
             failures_24h,
             knowledge_total,
+            success_rate_24h,
+            avg_duration_secs,
+            failure_stages,
         })
     }
 
@@ -341,6 +354,58 @@ impl EventStore {
 
         let events: Vec<PipelineEvent> = result.take(0).context("Failed to deserialize events")?;
         Ok(events)
+    }
+
+    /// Percentage of tasks that completed successfully in the last 24 hours.
+    ///
+    /// Returns 0-100. If there are no done or failed tasks in the window, returns 0.
+    pub async fn success_rate_24h(&self) -> Result<f64> {
+        let tasks = self.list_tasks(None).await?;
+        let cutoff = chrono::Utc::now() - chrono::Duration::hours(24);
+        let mut done = 0u64;
+        let mut failed = 0u64;
+        for t in &tasks {
+            if t.updated_at >= cutoff {
+                match t.status {
+                    TaskStatus::Done => done += 1,
+                    TaskStatus::Failed => failed += 1,
+                    _ => {}
+                }
+            }
+        }
+        let total = done + failed;
+        if total == 0 {
+            return Ok(0.0);
+        }
+        Ok((done as f64 / total as f64) * 100.0)
+    }
+
+    /// Breakdown of failure counts by pipeline stage in the last 24 hours.
+    pub async fn failure_stage_breakdown(&self) -> Result<Vec<(String, u64)>> {
+        let failures = self.get_recent_failures(24).await?;
+        let mut map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for f in &failures {
+            *map.entry(f.stage.clone()).or_insert(0) += 1;
+        }
+        let mut result: Vec<(String, u64)> = map.into_iter().collect();
+        result.sort_by_key(|item| std::cmp::Reverse(item.1));
+        Ok(result)
+    }
+
+    /// Average duration in seconds across all completed (done) tasks.
+    ///
+    /// Returns 0.0 if no tasks have completed.
+    pub async fn avg_duration_secs(&self) -> Result<f64> {
+        let tasks = self.list_tasks(None).await?;
+        let completed: Vec<&Task> = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Done && t.duration_secs > 0)
+            .collect();
+        if completed.is_empty() {
+            return Ok(0.0);
+        }
+        let total: u64 = completed.iter().map(|t| t.duration_secs as u64).sum();
+        Ok(total as f64 / completed.len() as f64)
     }
 
     /// Get all events, ordered by timestamp descending.
@@ -988,6 +1053,12 @@ pub struct TaskTemplate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct FailureStage {
+    pub stage: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Stats {
     pub tasks_total: u32,
     pub tasks_open: u32,
@@ -998,6 +1069,12 @@ pub struct Stats {
     pub events_total: u32,
     pub failures_24h: u32,
     pub knowledge_total: u32,
+    /// Percentage of tasks completed successfully in the last 24 hours.
+    pub success_rate_24h: f64,
+    /// Average duration in seconds across all completed tasks.
+    pub avg_duration_secs: f64,
+    /// Which pipeline stages fail most often in the last 24 hours.
+    pub failure_stages: Vec<FailureStage>,
 }
 
 use serde::{Deserialize, Serialize};

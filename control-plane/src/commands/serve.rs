@@ -1,4 +1,5 @@
 use clutter_control_plane::{
+    alerting::AlertEngine,
     broadcast::new_broadcaster,
     conflicts::ConflictTracker,
     dashboard, scaler,
@@ -182,6 +183,17 @@ pub async fn execute(
         info!(min = min_agents, max = max_agents, "Auto-scaler enabled");
     }
 
+    // Alert engine — reads webhook URL from CLUTTER_ALERT_WEBHOOK env var
+    let webhook_url = std::env::var("CLUTTER_ALERT_WEBHOOK").ok();
+    let alert_engine = AlertEngine::new(
+        Arc::clone(&store),
+        resource_monitor.clone(),
+        webhook_url,
+    );
+    let alert_engine_bg = alert_engine.clone();
+    tokio::spawn(async move { alert_engine_bg.run().await });
+    info!("Alert engine started");
+
     dashboard::serve_with_backend(
         store,
         broadcaster,
@@ -189,6 +201,7 @@ pub async fn execute(
         nats_url,
         Some(resource_monitor),
         backend_for_serve,
+        Some(alert_engine),
     )
     .await
 }
