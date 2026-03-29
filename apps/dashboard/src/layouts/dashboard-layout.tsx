@@ -19,6 +19,10 @@ import { KnowledgePage } from "@/features/knowledge/knowledge-page";
 import { ResourceMonitor } from "@/features/resources/resource-monitor";
 import { ClusterPanel } from "@/features/cluster/cluster-panel";
 import { FailureList } from "@/features/failures/failure-list";
+import { AlertsPanel } from "@/features/alerts/alerts-panel";
+import { FailureStages } from "@/features/stats/failure-stages";
+import { CostPanel } from "@/features/costs/cost-panel";
+import { useAlerts, useStats } from "@/hooks/use-stats";
 
 export function DashboardLayout() {
   const isMobile = useIsMobile();
@@ -54,6 +58,8 @@ export function DashboardLayout() {
   });
 
   const failures = useFailures();
+  const { alerts } = useAlerts();
+  const { stats } = useStats();
 
   const openTask = useCallback(async (task: Task) => {
     setSelectedTask(task);
@@ -103,7 +109,7 @@ export function DashboardLayout() {
       <div className="min-h-dvh p-3 pb-20">
         <DashboardHeader wsStatus={realtime.wsStatus} isLoading={false} isMobile onRefresh={() => qc.invalidateQueries()} />
         <ProjectSwitcher selectedProjectId={selectedProjectId} onSelectProject={setSelectedProjectId} />
-        <MobileNav activeView={mobileView} agentCount={realtime.agents.length} failureCount={failures.length} onChangeView={setMobileView} />
+        <MobileNav activeView={mobileView} agentCount={realtime.agents.length} failureCount={failures.length} alertCount={alerts.length} onChangeView={setMobileView} />
 
         {mobileView === "tasks" && selectedProjectId && (
           <ProjectTasks projectId={selectedProjectId} selectedTaskId={selectedTask?.id ?? null} onOpenTask={openTask} />
@@ -118,7 +124,15 @@ export function DashboardLayout() {
             onSelectAgent={setSelectedAgent} onKillAgent={handleKillAgent} onClearConversation={realtime.clearAgentConversation} />
         )}
         {mobileView === "knowledge" && <KnowledgePage />}
-        {mobileView === "system" && (<><ClusterPanel /><div className="mt-4"><ResourceMonitor metrics={realtime.resourceMetrics} isMobile /></div></>)}
+        {mobileView === "alerts" && <AlertsPanel />}
+        {mobileView === "costs" && <CostPanel />}
+        {mobileView === "system" && (
+          <>
+            <ClusterPanel />
+            <div className="mt-4"><ResourceMonitor metrics={realtime.resourceMetrics} isMobile /></div>
+            {stats && <div className="mt-4"><FailureStages stats={stats} /></div>}
+          </>
+        )}
         {mobileView === "failures" && <FailureList failures={failures} />}
         {taskDetail}
       </div>
@@ -138,6 +152,7 @@ export function DashboardLayout() {
           selectedProjectId={selectedProjectId}
           agentCount={realtime.agents.length}
           failureCount={failures.length}
+          alertCount={alerts.length}
           onChangeView={setDesktopView}
           onSelectProject={(id) => { setSelectedProjectId(id); setDesktopView("project"); }}
           onNewProject={() => setShowNewProject(true)}
@@ -165,7 +180,15 @@ export function DashboardLayout() {
               onKillAgent={handleKillAgent} onClearConversation={realtime.clearAgentConversation} />
           )}
           {desktopView === "knowledge" && <KnowledgePage />}
-          {desktopView === "system" && (<><ClusterPanel /><div className="mt-6"><ResourceMonitor metrics={realtime.resourceMetrics} isMobile={false} /></div></>)}
+          {desktopView === "alerts" && <AlertsPanel />}
+          {desktopView === "costs" && <CostPanel />}
+          {desktopView === "system" && (
+            <>
+              <ClusterPanel />
+              <div className="mt-6"><ResourceMonitor metrics={realtime.resourceMetrics} isMobile={false} /></div>
+              {stats && <div className="mt-6"><FailureStages stats={stats} /></div>}
+            </>
+          )}
           {desktopView === "failures" && <FailureList failures={failures} />}
         </div>
       </div>

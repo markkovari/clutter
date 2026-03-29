@@ -63,7 +63,7 @@ pub struct AppState {
     ),
     paths(
         list_tasks, create_task, get_task, update_task, patch_task, delete_task,
-        requeue_task, heartbeat_task, list_task_events,
+        requeue_task, heartbeat_task, list_task_events, list_task_logs,
         list_events, list_failures,
         list_projects, create_project, get_project, update_project, delete_project,
         list_project_tasks, create_project_task, project_stats,
@@ -77,6 +77,7 @@ pub struct AppState {
         crate::tasks::Task, crate::tasks::TaskStatus, crate::tasks::Project,
         crate::events::PipelineEvent, crate::events::EventStatus,
         crate::store::KnowledgeChunk, crate::store::ProjectStats,
+        crate::store::LogEntry,
         crate::store::TaskTemplate, crate::store::Stats, crate::store::FailureStage,
         crate::cluster::ClusterInfo, crate::cluster::NodeInfo,
         crate::cluster::ClusterTotals, crate::cluster::AgentJobInfo,
@@ -166,6 +167,7 @@ pub fn build_router_full(
         .route("/api/tasks/:id/requeue", post(requeue_task))
         .route("/api/tasks/:id/heartbeat", post(heartbeat_task))
         .route("/api/tasks/:id/events", get(list_task_events))
+        .route("/api/tasks/:id/logs", get(list_task_logs))
         .route("/api/events", get(list_events))
         .route("/api/events/failures", get(list_failures))
         .route("/api/knowledge", get(list_knowledge).post(create_knowledge))
@@ -191,7 +193,9 @@ pub fn build_router_full(
         .route("/api/conversation", post(ingest_conversation))
         .route("/api/agents/:id/kill", post(kill_agent))
         .route("/api/alerts", get(list_alerts))
+        .route("/api/costs", get(cost_summary))
         .route("/api/metrics", get(metrics))
+        .route("/metrics", get(prometheus_metrics))
         .route("/api/stats", get(stats))
         .route("/api/cluster", get(cluster_info))
         .route("/api/health", get(health))
@@ -612,6 +616,27 @@ async fn project_stats(
     state
         .store
         .get_project_stats(&project_id)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Get cost summary across all projects.
+#[utoipa::path(
+    get,
+    path = "/api/costs",
+    tag = "costs",
+    responses(
+        (status = 200, description = "Cost summary", body = crate::store::CostSummary),
+        (status = 500, description = "Internal server error")
+    )
+)]
+async fn cost_summary(
+    State(state): State<AppState>,
+) -> Result<Json<crate::store::CostSummary>, (StatusCode, String)> {
+    state
+        .store
+        .get_cost_summary()
         .await
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -1066,6 +1091,29 @@ async fn list_task_events(
     state
         .store
         .get_task_events(&id, 200)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// List log entries for a specific task.
+#[utoipa::path(
+    get,
+    path = "/api/tasks/{id}/logs",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task ID")),
+    responses(
+        (status = 200, description = "List of log entries for this task", body = Vec<crate::store::LogEntry>),
+        (status = 500, description = "Internal server error")
+    )
+)]
+async fn list_task_logs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<crate::store::LogEntry>>, (StatusCode, String)> {
+    state
+        .store
+        .get_task_logs(&id, 500)
         .await
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -1593,6 +1641,35 @@ async fn metrics(
         StatusCode::SERVICE_UNAVAILABLE,
         "No metrics available yet".to_string(),
     ))
+}
+
+// ── Prometheus metrics ───────────────────────────────────────────────────────
+
+/// Prometheus-compatible `/metrics` endpoint that returns metrics in text format.
+async fn prometheus_metrics(
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    // Build a default (no-op) monitor when the real one is not configured so we
+    // can still emit task-level metrics.
+    let default_monitor;
+    let monitor = match state.resource_monitor.as_ref() {
+        Some(m) => m,
+        None => {
+            default_monitor = ResourceMonitor::new();
+            &default_monitor
+        }
+    };
+
+    let body = crate::metrics::render_metrics(&state.store, monitor).await;
+
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
 }
 
 // ── Alerts ───────────────────────────────────────────────────────────────────

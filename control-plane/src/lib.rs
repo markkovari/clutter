@@ -10,6 +10,7 @@ pub mod docker;
 pub mod events;
 #[cfg(feature = "k8s")]
 pub mod k8s;
+pub mod metrics;
 pub mod nats;
 pub mod pr;
 pub mod resources;

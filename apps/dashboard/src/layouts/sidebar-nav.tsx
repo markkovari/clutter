@@ -1,14 +1,15 @@
-import { FolderOpen, Bot, Brain, Server, AlertTriangle, Plus } from "lucide-react";
+import { FolderOpen, Bot, Brain, Server, AlertTriangle, Plus, Bell, DollarSign } from "lucide-react";
 import { cn } from "@clutter/ui";
 import { useProjects } from "@/hooks/use-projects";
 
-export type DesktopView = "project" | "agents" | "knowledge" | "system" | "failures";
+export type DesktopView = "project" | "agents" | "knowledge" | "system" | "failures" | "alerts" | "costs";
 
 interface SidebarNavProps {
   activeView: DesktopView;
   selectedProjectId: string | null;
   agentCount: number;
   failureCount: number;
+  alertCount: number;
   onChangeView: (view: DesktopView) => void;
   onSelectProject: (id: string | null) => void;
   onNewProject: () => void;
@@ -68,6 +69,7 @@ export function SidebarNav({
   selectedProjectId,
   agentCount,
   failureCount,
+  alertCount,
   onChangeView,
   onSelectProject,
   onNewProject,
@@ -127,6 +129,20 @@ export function SidebarNav({
         label="Knowledge"
         active={activeView === "knowledge"}
         onClick={() => onChangeView("knowledge")}
+      />
+      <NavItem
+        icon={Bell}
+        label="Alerts"
+        count={alertCount}
+        active={activeView === "alerts"}
+        onClick={() => onChangeView("alerts")}
+        variant={alertCount > 0 ? "destructive" : undefined}
+      />
+      <NavItem
+        icon={DollarSign}
+        label="Costs"
+        active={activeView === "costs"}
+        onClick={() => onChangeView("costs")}
       />
       <NavItem
         icon={Server}

@@ -110,6 +110,13 @@ impl EventStore {
             "DEFINE FIELD IF NOT EXISTS name ON templates TYPE string",
             "DEFINE FIELD IF NOT EXISTS description ON templates TYPE string",
             "DEFINE FIELD IF NOT EXISTS created_at ON templates TYPE datetime",
+            // Logs
+            "DEFINE TABLE IF NOT EXISTS logs SCHEMAFULL",
+            "DEFINE FIELD IF NOT EXISTS agent_id ON logs TYPE string",
+            "DEFINE FIELD IF NOT EXISTS task_id ON logs TYPE string",
+            "DEFINE FIELD IF NOT EXISTS lines ON logs TYPE array<string>",
+            "DEFINE FIELD IF NOT EXISTS lines.* ON logs TYPE string",
+            "DEFINE FIELD IF NOT EXISTS timestamp ON logs TYPE datetime",
         ];
 
         for stmt in &stmts {
@@ -419,6 +426,46 @@ impl EventStore {
 
         let events: Vec<PipelineEvent> = result.take(0).context("Failed to deserialize events")?;
         Ok(events)
+    }
+
+    // ── Logs ──────────────────────────────────────────────────────────────────
+
+    /// Store agent log lines for a task.
+    pub async fn store_agent_log(
+        &self,
+        agent_id: &str,
+        task_id: &str,
+        lines: &[String],
+    ) -> Result<()> {
+        self.db
+            .query(
+                "CREATE logs SET
+                    agent_id = $agent_id,
+                    task_id = $task_id,
+                    lines = $lines,
+                    timestamp = time::now()",
+            )
+            .bind(("agent_id", agent_id.to_string()))
+            .bind(("task_id", task_id.to_string()))
+            .bind(("lines", lines.to_vec()))
+            .await
+            .context("Failed to store agent log")?;
+        Ok(())
+    }
+
+    /// Get logs for a specific task, ordered by timestamp ascending.
+    pub async fn get_task_logs(&self, task_id: &str, limit: usize) -> Result<Vec<LogEntry>> {
+        let mut result = self
+            .db
+            .query(
+                "SELECT * FROM logs WHERE task_id = $task_id ORDER BY timestamp ASC LIMIT $limit",
+            )
+            .bind(("task_id", task_id.to_string()))
+            .bind(("limit", limit))
+            .await
+            .context("Failed to query task logs")?;
+        let logs: Vec<LogEntry> = result.take(0).context("Failed to deserialize logs")?;
+        Ok(logs)
     }
 
     // ── Tasks ─────────────────────────────────────────────────────────────────
@@ -893,6 +940,12 @@ impl EventStore {
         let total_duration: u32 = tasks.iter().map(|t| t.duration_secs).sum();
         let avg_duration = total_duration.checked_div(done).unwrap_or(0);
 
+        let cost_per_hour: f64 = std::env::var("CLUTTER_COST_PER_HOUR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.50);
+        let estimated_cost_usd = total_duration as f64 * cost_per_hour / 3600.0;
+
         Ok(ProjectStats {
             tasks_total: tasks.len() as u32,
             tasks_open: open,
@@ -902,6 +955,47 @@ impl EventStore {
             knowledge_count,
             total_duration_secs: total_duration,
             avg_duration_secs: avg_duration,
+            estimated_cost_usd,
+        })
+    }
+
+    /// Get a cost summary across all projects.
+    pub async fn get_cost_summary(&self) -> Result<CostSummary> {
+        let cost_per_hour: f64 = std::env::var("CLUTTER_COST_PER_HOUR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.50);
+
+        let projects = self.list_projects().await?;
+        let mut by_project = Vec::new();
+        let mut total_compute_secs: u64 = 0;
+
+        for project in &projects {
+            let pid = match &project.id {
+                Some(id) => id.clone(),
+                None => continue,
+            };
+            let tasks = self.list_project_tasks(&pid).await?;
+            let compute_secs: u64 = tasks.iter().map(|t| t.duration_secs as u64).sum();
+            let task_count = tasks.len() as u64;
+            let estimated_cost_usd = compute_secs as f64 * cost_per_hour / 3600.0;
+            total_compute_secs += compute_secs;
+
+            by_project.push(ProjectCost {
+                project_id: pid,
+                project_name: project.name.clone(),
+                compute_secs,
+                estimated_cost_usd,
+                task_count,
+            });
+        }
+
+        let total_estimated_cost_usd = total_compute_secs as f64 * cost_per_hour / 3600.0;
+
+        Ok(CostSummary {
+            total_compute_secs,
+            total_estimated_cost_usd,
+            by_project,
         })
     }
 
@@ -1039,6 +1133,23 @@ pub struct ProjectStats {
     pub knowledge_count: u32,
     pub total_duration_secs: u32,
     pub avg_duration_secs: u32,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ProjectCost {
+    pub project_id: String,
+    pub project_name: String,
+    pub compute_secs: u64,
+    pub estimated_cost_usd: f64,
+    pub task_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct CostSummary {
+    pub total_compute_secs: u64,
+    pub total_estimated_cost_usd: f64,
+    pub by_project: Vec<ProjectCost>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1050,6 +1161,14 @@ pub struct TaskTemplate {
     pub name: String,
     pub description: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct LogEntry {
+    pub agent_id: String,
+    pub task_id: String,
+    pub lines: Vec<String>,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

@@ -103,6 +103,13 @@ pub async fn subscribe_store_and_broadcast(
                 let payload = String::from_utf8_lossy(&msg.payload);
                 match serde_json::from_str::<LogMessage>(&payload) {
                     Ok(log_msg) => {
+                        if let Err(e) = store.store_agent_log(
+                            &log_msg.agent_id,
+                            &log_msg.task_id,
+                            &log_msg.lines,
+                        ).await {
+                            error!("Failed to store agent log: {e}");
+                        }
                         let _ = broadcaster.send(WsEvent::SystemLog {
                             agent_id: log_msg.agent_id,
                             task_id: log_msg.task_id,
