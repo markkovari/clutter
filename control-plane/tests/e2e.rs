@@ -1208,3 +1208,172 @@ async fn scenario_task_tracks_attempts() {
     assert_eq!(claimed.attempts, 1, "first claim should set attempts=1");
     assert_eq!(claimed.max_attempts, 3);
 }
+
+// ── Scenario 26: POST /api/tasks validates description non-empty ────────────
+//
+// Feature: Input validation
+//   Scenario: Creating a task with empty description returns 400
+//     Given  a running control plane server
+//     When   I POST /api/tasks with an empty description
+//     Then   the response is 400 with a descriptive error
+
+#[tokio::test]
+async fn scenario_task_empty_description_rejected() {
+    let (base, _, _dir) = start_server().await;
+
+    let (status, body) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("description"));
+
+    // Whitespace-only is also empty
+    let (status, body) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "   " }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("description"));
+}
+
+// ── Scenario 27: POST /api/tasks validates description length ───────────────
+//
+// Feature: Input validation
+//   Scenario: Creating a task with description over 500 chars returns 400
+
+#[tokio::test]
+async fn scenario_task_description_too_long_rejected() {
+    let (base, _, _dir) = start_server().await;
+
+    let long_desc = "x".repeat(501);
+    let (status, body) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": long_desc }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("500"));
+}
+
+// ── Scenario 28: POST /api/tasks validates repo_url ─────────────────────────
+//
+// Feature: Input validation
+//   Scenario: Creating a task with invalid repo_url returns 400
+
+#[tokio::test]
+async fn scenario_task_invalid_repo_url_rejected() {
+    let (base, _, _dir) = start_server().await;
+
+    let (status, body) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({ "description": "valid task", "repo_url": "not-a-url" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("repo_url"));
+}
+
+// ── Scenario 29: POST /api/tasks accepts valid input ────────────────────────
+//
+// Feature: Input validation
+//   Scenario: Creating a task with valid input succeeds
+
+#[tokio::test]
+async fn scenario_task_valid_input_accepted() {
+    let (base, _, _dir) = start_server().await;
+
+    let (status, body) = post_json(
+        &format!("{base}/api/tasks"),
+        serde_json::json!({
+            "description": "implement feature X",
+            "repo_url": "https://github.com/org/repo"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["id"].as_str().is_some());
+}
+
+// ── Scenario 30: POST /api/projects validates name ──────────────────────────
+//
+// Feature: Input validation
+//   Scenario: Creating a project with empty name returns 400
+
+#[tokio::test]
+async fn scenario_project_empty_name_rejected() {
+    let (base, _, _dir) = start_server().await;
+
+    let (status, body) = post_json(
+        &format!("{base}/api/projects"),
+        serde_json::json!({ "name": "", "repo_url": "https://github.com/org/repo" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("name"));
+}
+
+// ── Scenario 31: POST /api/projects validates repo_url ──────────────────────
+//
+// Feature: Input validation
+//   Scenario: Creating a project with invalid repo_url returns 400
+
+#[tokio::test]
+async fn scenario_project_invalid_repo_url_rejected() {
+    let (base, _, _dir) = start_server().await;
+
+    let (status, body) = post_json(
+        &format!("{base}/api/projects"),
+        serde_json::json!({ "name": "my project", "repo_url": "ftp://invalid" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("repo_url"));
+}
+
+// ── Scenario 32: POST /api/projects validates description ───────────────────
+//
+// Feature: Input validation
+//   Scenario: Creating a project with description over 500 chars returns 400
+
+#[tokio::test]
+async fn scenario_project_description_too_long_rejected() {
+    let (base, _, _dir) = start_server().await;
+
+    let long_desc = "y".repeat(501);
+    let (status, body) = post_json(
+        &format!("{base}/api/projects"),
+        serde_json::json!({
+            "name": "my project",
+            "repo_url": "https://github.com/org/repo",
+            "description": long_desc,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("500"));
+}
+
+// ── Scenario 33: POST /api/projects accepts valid input ─────────────────────
+//
+// Feature: Input validation
+//   Scenario: Creating a project with valid input succeeds
+
+#[tokio::test]
+async fn scenario_project_valid_input_accepted() {
+    let (base, _, _dir) = start_server().await;
+
+    let (status, body) = post_json(
+        &format!("{base}/api/projects"),
+        serde_json::json!({
+            "name": "my project",
+            "repo_url": "https://github.com/org/repo",
+            "description": "A valid description",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["id"].as_str().is_some());
+}
