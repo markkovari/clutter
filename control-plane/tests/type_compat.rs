@@ -11,14 +11,6 @@ use clutter_control_plane::tasks::{Project, Task, TaskStatus};
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-fn json_keys(v: &Value) -> Vec<String> {
-    v.as_object()
-        .expect("expected JSON object")
-        .keys()
-        .cloned()
-        .collect()
-}
-
 fn assert_has_key(v: &Value, key: &str) {
     assert!(
         v.as_object()

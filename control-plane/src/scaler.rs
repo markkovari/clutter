@@ -212,6 +212,79 @@ impl AgentPool {
     }
 }
 
+/// Agent worker that respects a shutdown signal.
+/// Same logic as the existing `agent_worker` in main.rs but with a
+/// shutdown channel — when signaled, finishes the current task then exits.
+async fn scalable_agent_worker(
+    agent_id: &str,
+    mut shutdown_rx: watch::Receiver<bool>,
+    config: &ScalerConfig,
+    store: Arc<EventStore>,
+    tracker: Arc<Mutex<ConflictTracker>>,
+    broadcaster: Broadcaster,
+    resource_monitor: ResourceMonitor,
+) {
+    loop {
+        // Check shutdown signal
+        if *shutdown_rx.borrow() {
+            info!(agent = %agent_id, "Agent received shutdown signal, exiting");
+            break;
+        }
+
+        // Resource pressure check
+        if let Some(backoff) = resource_monitor
+            .check_pressure(config.max_cpu_pct, 90)
+            .await
+        {
+            tokio::time::sleep(backoff).await;
+            continue;
+        }
+
+        // Try to claim a task
+        let task = match store.claim_task(agent_id).await {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                // No tasks — wait for NATS notification or timeout
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            info!(agent = %agent_id, "Agent shutting down (idle)");
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            Err(e) => {
+                warn!(agent = %agent_id, "Claim error: {e}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+
+        // Delegate task execution to shared worker logic
+        let worker_config = crate::worker::AgentWorkerConfig {
+            image: config.image.clone(),
+            default_repo: config.default_repo.clone(),
+            volumes: config.volumes.clone(),
+            nats_url: config.nats_url.clone(),
+            backend: config.backend.clone(),
+            control_plane_url: config.control_plane_url.clone(),
+        };
+
+        let _ = crate::worker::run_task(
+            agent_id,
+            &task,
+            &worker_config,
+            &store,
+            &tracker,
+            &broadcaster,
+        )
+        .await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,78 +443,5 @@ mod tests {
             !*rx1.borrow(),
             "agent-1 should not have received a shutdown signal"
         );
-    }
-}
-
-/// Agent worker that respects a shutdown signal.
-/// Same logic as the existing `agent_worker` in main.rs but with a
-/// shutdown channel — when signaled, finishes the current task then exits.
-async fn scalable_agent_worker(
-    agent_id: &str,
-    mut shutdown_rx: watch::Receiver<bool>,
-    config: &ScalerConfig,
-    store: Arc<EventStore>,
-    tracker: Arc<Mutex<ConflictTracker>>,
-    broadcaster: Broadcaster,
-    resource_monitor: ResourceMonitor,
-) {
-    loop {
-        // Check shutdown signal
-        if *shutdown_rx.borrow() {
-            info!(agent = %agent_id, "Agent received shutdown signal, exiting");
-            break;
-        }
-
-        // Resource pressure check
-        if let Some(backoff) = resource_monitor
-            .check_pressure(config.max_cpu_pct, 90)
-            .await
-        {
-            tokio::time::sleep(backoff).await;
-            continue;
-        }
-
-        // Try to claim a task
-        let task = match store.claim_task(agent_id).await {
-            Ok(Some(t)) => t,
-            Ok(None) => {
-                // No tasks — wait for NATS notification or timeout
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            info!(agent = %agent_id, "Agent shutting down (idle)");
-                            break;
-                        }
-                    }
-                }
-                continue;
-            }
-            Err(e) => {
-                warn!(agent = %agent_id, "Claim error: {e}");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
-            }
-        };
-
-        // Delegate task execution to shared worker logic
-        let worker_config = crate::worker::AgentWorkerConfig {
-            image: config.image.clone(),
-            default_repo: config.default_repo.clone(),
-            volumes: config.volumes.clone(),
-            nats_url: config.nats_url.clone(),
-            backend: config.backend.clone(),
-            control_plane_url: config.control_plane_url.clone(),
-        };
-
-        let _ = crate::worker::run_task(
-            agent_id,
-            &task,
-            &worker_config,
-            &store,
-            &tracker,
-            &broadcaster,
-        )
-        .await;
     }
 }
