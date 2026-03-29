@@ -608,12 +608,11 @@ async fn main() -> Result<()> {
                 let spass = surreal_pass.clone();
                 let bc = broadcaster.clone();
                 tokio::spawn(async move {
-                    if let Ok(sub_store) = EventStore::connect(&su, &suser, &spass).await {
-                        if let Err(e) =
+                    if let Ok(sub_store) = EventStore::connect(&su, &suser, &spass).await
+                        && let Err(e) =
                             crate::nats::subscribe_store_and_broadcast(&nurl, sub_store, bc).await
-                        {
-                            error!("NATS subscriber error: {e}");
-                        }
+                    {
+                        error!("NATS subscriber error: {e}");
                     }
                 });
             }
@@ -797,7 +796,7 @@ async fn main() -> Result<()> {
                     if tasks.is_empty() {
                         println!("No tasks found");
                     } else {
-                        println!("{:<12} {:<15} {}", "STATUS", "CLAIMED BY", "DESCRIPTION");
+                        println!("{:<12} {:<15} DESCRIPTION", "STATUS", "CLAIMED BY");
                         println!("{}", "-".repeat(60));
                         for t in &tasks {
                             let claimed = t.claimed_by.as_deref().unwrap_or("-");
@@ -847,7 +846,9 @@ async fn main() -> Result<()> {
                 } => {
                     let tags: Vec<&str> = tag.iter().map(|s| s.as_str()).collect();
                     store
-                        .store_knowledge(&content, &source, &tags, None, None, None, None, None)
+                        .store_knowledge(
+                            &crate::store::KnowledgeInput::new(&content, &source).tags(&tags),
+                        )
                         .await?;
                     println!("Knowledge stored from source '{source}'");
                 }
@@ -1064,21 +1065,20 @@ async fn agent_worker(
             format!("NATS_URL={docker_nats}"),
             format!("GIT_BRANCH={branch}"),
         ];
-        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-            if !key.is_empty() {
-                env_extra.push(format!("ANTHROPIC_API_KEY={key}"));
-            }
+        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
+            && !key.is_empty()
+        {
+            env_extra.push(format!("ANTHROPIC_API_KEY={key}"));
         }
         // Extract GH_TOKEN for all backends (Docker, K8s, native)
-        if !env_extra.iter().any(|e| e.starts_with("GH_TOKEN=")) {
-            if let Ok(output) = std::process::Command::new("gh")
+        if !env_extra.iter().any(|e| e.starts_with("GH_TOKEN="))
+            && let Ok(output) = std::process::Command::new("gh")
                 .args(["auth", "token"])
                 .output()
-            {
-                let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !token.is_empty() && output.status.success() {
-                    env_extra.push(format!("GH_TOKEN={token}"));
-                }
+        {
+            let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !token.is_empty() && output.status.success() {
+                env_extra.push(format!("GH_TOKEN={token}"));
             }
         }
         if !control_plane_url.is_empty() {
@@ -1259,18 +1259,16 @@ async fn agent_worker(
                     "Task '{}' completed successfully by {}. Branch: {}",
                     task.description, agent_id, branch
                 );
-                let _ = store
-                    .store_knowledge(
-                        &knowledge_content,
-                        &task_id,
-                        &["task", "success"],
-                        Some(agent_id),
-                        Some("system"),
-                        task.project_id.as_deref(),
-                        Some(&task_id),
-                        Some("task_summary"),
-                    )
-                    .await;
+                let mut ki = crate::store::KnowledgeInput::new(&knowledge_content, &task_id)
+                    .tags(&["task", "success"])
+                    .agent(agent_id)
+                    .role("system")
+                    .task(&task_id)
+                    .kind("task_summary");
+                if let Some(ref pid) = task.project_id {
+                    ki = ki.project(pid);
+                }
+                let _ = store.store_knowledge(&ki).await;
             }
             Err(e) => {
                 error!(agent = %agent_id, task = %task_id, "Task failed: {e}");
@@ -1325,18 +1323,16 @@ async fn agent_worker(
                     "Task '{}' FAILED on agent {} (attempt {}/{}). Error: {}",
                     task.description, agent_id, task.attempts, task.max_attempts, e
                 );
-                let _ = store
-                    .store_knowledge(
-                        &knowledge_content,
-                        &task_id,
-                        &["task", "failure"],
-                        Some(agent_id),
-                        Some("system"),
-                        task.project_id.as_deref(),
-                        Some(&task_id),
-                        Some("task_summary"),
-                    )
-                    .await;
+                let mut ki = crate::store::KnowledgeInput::new(&knowledge_content, &task_id)
+                    .tags(&["task", "failure"])
+                    .agent(agent_id)
+                    .role("system")
+                    .task(&task_id)
+                    .kind("task_summary");
+                if let Some(ref pid) = task.project_id {
+                    ki = ki.project(pid);
+                }
+                let _ = store.store_knowledge(&ki).await;
             }
         }
     }

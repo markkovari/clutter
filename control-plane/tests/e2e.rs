@@ -161,7 +161,7 @@ async fn scenario_patch_task_done() {
     // PATCH with branch + PR URL
     let client = reqwest::Client::new();
     let resp = client
-        .patch(&format!("{base}/api/tasks/{id}"))
+        .patch(format!("{base}/api/tasks/{id}"))
         .json(&serde_json::json!({
             "pr_url": "https://github.com/org/repo/pull/42",
             "branch_name": "agent-1/add-pagination"
@@ -277,7 +277,7 @@ async fn scenario_ws_receives_task_update() {
 
     let client = reqwest::Client::new();
     client
-        .patch(&format!("{base}/api/tasks/{id}"))
+        .patch(format!("{base}/api/tasks/{id}"))
         .json(&serde_json::json!({
             "pr_url": "https://github.com/org/repo/pull/1",
             "branch_name": "agent-1/ws-test"
@@ -428,7 +428,7 @@ async fn scenario_task_list_shows_done_after_patch() {
     // Complete only the first
     let client = reqwest::Client::new();
     client
-        .patch(&format!("{base}/api/tasks/{id1}"))
+        .patch(format!("{base}/api/tasks/{id1}"))
         .json(&serde_json::json!({ "pr_url": "https://github.com/org/repo/pull/10", "branch_name": "feat/alpha" }))
         .send()
         .await
@@ -456,7 +456,7 @@ async fn scenario_task_list_shows_done_after_patch() {
 
 #[tokio::test]
 async fn scenario_events_filtered_by_agent() {
-    let (base, _, _dir) = start_server().await;
+    let (_base, _, _dir) = start_server().await;
     let store = Arc::new(
         clutter_control_plane::store::EventStore::connect_temp()
             .await
@@ -731,14 +731,13 @@ async fn scenario_knowledge_limit_respected() {
     for i in 0..5 {
         store
             .store_knowledge(
-                &format!("auth detail {i}: the token is validated by middleware"),
-                &format!("task-{i}"),
-                &["auth"],
-                Some("agent-1"),
-                Some("assistant"),
-                None,
-                None,
-                None,
+                &clutter_control_plane::store::KnowledgeInput::new(
+                    format!("auth detail {i}: the token is validated by middleware"),
+                    format!("task-{i}"),
+                )
+                .tags(&["auth"])
+                .agent("agent-1")
+                .role("assistant"),
             )
             .await
             .unwrap();
@@ -819,7 +818,7 @@ async fn scenario_patch_unknown_task_is_silent() {
 
     // complete_task on a nonexistent ID — store silently does nothing, handler returns 200
     let resp = client
-        .patch(&format!("{base}/api/tasks/nonexistent-id-000"))
+        .patch(format!("{base}/api/tasks/nonexistent-id-000"))
         .json(&serde_json::json!({ "pr_url": "https://github.com/org/repo/pull/1" }))
         .send()
         .await
@@ -900,7 +899,7 @@ async fn scenario_knowledge_post_and_list() {
     // Write a knowledge chunk
     let client = reqwest::Client::new();
     let resp = client
-        .post(&format!("{base}/api/knowledge"))
+        .post(format!("{base}/api/knowledge"))
         .json(&serde_json::json!({
             "content": "Always run db.migrate() before deploying — skipping it caused the prod outage.",
             "source": "task-99",
@@ -950,7 +949,7 @@ async fn scenario_knowledge_tag_filter() {
 
     // Write two chunks with different tags
     client
-        .post(&format!("{base}/api/knowledge"))
+        .post(format!("{base}/api/knowledge"))
         .json(&serde_json::json!({
             "content": "JWT tokens expire after 1h — always refresh before submitting PRs.",
             "source": "task-auth-1",
@@ -961,7 +960,7 @@ async fn scenario_knowledge_tag_filter() {
         .unwrap();
 
     client
-        .post(&format!("{base}/api/knowledge"))
+        .post(format!("{base}/api/knowledge"))
         .json(&serde_json::json!({
             "content": "Helm deploy requires --wait so rollout errors surface immediately.",
             "source": "task-deploy-1",
@@ -1004,7 +1003,7 @@ async fn scenario_knowledge_write_then_search_roundtrip() {
     let client = reqwest::Client::new();
 
     client
-        .post(&format!("{base}/api/knowledge"))
+        .post(format!("{base}/api/knowledge"))
         .json(&serde_json::json!({
             "content": "SurrealDB claim_task uses WHERE status='open' to prevent double-claiming.",
             "source": "task-store-fix",
@@ -1048,7 +1047,7 @@ async fn scenario_knowledge_write_then_search_roundtrip() {
 #[tokio::test]
 async fn scenario_heartbeat_updates_timestamp() {
     let (base, _, _dir) = start_server().await;
-    let client = reqwest::Client::new();
+    let _client = reqwest::Client::new();
 
     // Create a task
     let (_, body) = post_json(
@@ -1056,7 +1055,7 @@ async fn scenario_heartbeat_updates_timestamp() {
         serde_json::json!({"description": "heartbeat test"}),
     )
     .await;
-    let id = body["id"].as_str().unwrap().to_string();
+    let _id = body["id"].as_str().unwrap().to_string();
 
     // Claim + start the task (via PATCH to set it in_progress)
     // Use the store directly through the API: first claim via a small trick —
@@ -1132,7 +1131,7 @@ async fn scenario_heartbeat_http_returns_204() {
 
     // Heartbeat on an open task (will execute but won't match WHERE clause — that's fine)
     let resp = client
-        .post(&format!("{base}/api/tasks/{id}/heartbeat"))
+        .post(format!("{base}/api/tasks/{id}/heartbeat"))
         .send()
         .await
         .unwrap();
@@ -1172,7 +1171,7 @@ async fn scenario_stats_reflect_task_counts() {
 
     // Complete task B via PATCH
     client
-        .patch(&format!("{base}/api/tasks/{id_b}"))
+        .patch(format!("{base}/api/tasks/{id_b}"))
         .json(&serde_json::json!({"branch_name": "agent/b"}))
         .send()
         .await
@@ -1201,7 +1200,7 @@ async fn scenario_task_tracks_attempts() {
 
     let mut task = clutter_control_plane::tasks::Task::new("retry test");
     task.max_attempts = 3;
-    let id = store.create_task(&task).await.unwrap();
+    let _id = store.create_task(&task).await.unwrap();
 
     // Claim increments attempts
     let claimed = store.claim_task("agent-r").await.unwrap().unwrap();

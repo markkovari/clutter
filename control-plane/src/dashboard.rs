@@ -421,16 +421,12 @@ async fn create_project(
 
     let mut project = crate::tasks::Project::new(body.name, body.repo_url);
     project.description = body.description;
-    let id = state
-        .store
-        .create_project(&project)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-        })?;
+    let id = state.store.create_project(&project).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+    })?;
     Ok(Json(serde_json::json!({"id": id})))
 }
 
@@ -759,26 +755,22 @@ async fn create_task(
     if body.description.len() > 500 {
         return Err(bad_request("description must be under 500 characters"));
     }
-    if let Some(ref url) = body.repo_url {
-        if !is_valid_url(url) {
-            return Err(bad_request("repo_url must be a valid HTTP(S) URL"));
-        }
+    if let Some(ref url) = body.repo_url
+        && !is_valid_url(url)
+    {
+        return Err(bad_request("repo_url must be a valid HTTP(S) URL"));
     }
 
     let mut task = Task::new(body.description);
     if let Some(url) = body.repo_url {
         task = task.with_repo(url);
     }
-    let id = state
-        .store
-        .create_task(&task)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": e.to_string()})),
-            )
-        })?;
+    let id = state.store.create_task(&task).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+    })?;
 
     // Notify waiting agent workers via NATS (best-effort — ignore errors)
     if let Some(ref nurl) = state.nats_url {
@@ -1163,18 +1155,25 @@ async fn create_knowledge(
         .iter()
         .map(|s| s.as_str())
         .collect();
+    let mut ki = crate::store::KnowledgeInput::new(&body.content, &body.source).tags(&tags);
+    if let Some(ref a) = body.agent_id {
+        ki = ki.agent(a);
+    }
+    if let Some(ref r) = body.role {
+        ki = ki.role(r);
+    }
+    if let Some(ref p) = body.project_id {
+        ki = ki.project(p);
+    }
+    if let Some(ref t) = body.task_id {
+        ki = ki.task(t);
+    }
+    if let Some(ref k) = body.kind {
+        ki = ki.kind(k);
+    }
     state
         .store
-        .store_knowledge(
-            &body.content,
-            &body.source,
-            &tags,
-            body.agent_id.as_deref(),
-            body.role.as_deref(),
-            body.project_id.as_deref(),
-            body.task_id.as_deref(),
-            body.kind.as_deref(),
-        )
+        .store_knowledge(&ki)
         .await
         .map(|_| StatusCode::CREATED)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -1286,25 +1285,22 @@ async fn embed_query(text: &str, ollama_url: &str, openai_key: &str) -> Option<V
         .timeout(std::time::Duration::from_secs(10))
         .send()
         .await
+        && resp.status().is_success()
+        && let Ok(body) = resp.json::<serde_json::Value>().await
+        && let Some(arr) = body.get("embedding").and_then(|e| e.as_array())
     {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.json::<serde_json::Value>().await {
-                if let Some(arr) = body.get("embedding").and_then(|e| e.as_array()) {
-                    let vec: Vec<f32> = arr
-                        .iter()
-                        .filter_map(|v| v.as_f64().map(|f| f as f32))
-                        .collect();
-                    if !vec.is_empty() {
-                        return Some(vec);
-                    }
-                }
-            }
+        let vec: Vec<f32> = arr
+            .iter()
+            .filter_map(|v| v.as_f64().map(|f| f as f32))
+            .collect();
+        if !vec.is_empty() {
+            return Some(vec);
         }
     }
 
     // Fallback to OpenAI
-    if !openai_key.is_empty() {
-        if let Ok(resp) = client
+    if !openai_key.is_empty()
+        && let Ok(resp) = client
             .post("https://api.openai.com/v1/embeddings")
             .header("Authorization", format!("Bearer {openai_key}"))
             .json(&serde_json::json!({
@@ -1314,21 +1310,16 @@ async fn embed_query(text: &str, ollama_url: &str, openai_key: &str) -> Option<V
             .timeout(std::time::Duration::from_secs(10))
             .send()
             .await
-        {
-            if resp.status().is_success() {
-                if let Ok(body) = resp.json::<serde_json::Value>().await {
-                    if let Some(arr) = body.pointer("/data/0/embedding").and_then(|e| e.as_array())
-                    {
-                        let vec: Vec<f32> = arr
-                            .iter()
-                            .filter_map(|v| v.as_f64().map(|f| f as f32))
-                            .collect();
-                        if !vec.is_empty() {
-                            return Some(vec);
-                        }
-                    }
-                }
-            }
+        && resp.status().is_success()
+        && let Ok(body) = resp.json::<serde_json::Value>().await
+        && let Some(arr) = body.pointer("/data/0/embedding").and_then(|e| e.as_array())
+    {
+        let vec: Vec<f32> = arr
+            .iter()
+            .filter_map(|v| v.as_f64().map(|f| f as f32))
+            .collect();
+        if !vec.is_empty() {
+            return Some(vec);
         }
     }
 
@@ -1632,22 +1623,21 @@ async fn kill_agent(
                 task.status,
                 crate::tasks::TaskStatus::Claimed | crate::tasks::TaskStatus::InProgress
             )
+            && let Some(ref id) = task.id
         {
-            if let Some(ref id) = task.id {
-                let _ = state
-                    .store
-                    .fail_task(id, &format!("Killed via dashboard (agent {agent_id})"))
-                    .await;
+            let _ = state
+                .store
+                .fail_task(id, &format!("Killed via dashboard (agent {agent_id})"))
+                .await;
 
-                let _ = state.broadcaster.send(WsEvent::TaskUpdate {
-                    task_id: id.clone(),
-                    status: "failed".into(),
-                    pr_url: None,
-                    branch_name: None,
-                });
+            let _ = state.broadcaster.send(WsEvent::TaskUpdate {
+                task_id: id.clone(),
+                status: "failed".into(),
+                pr_url: None,
+                branch_name: None,
+            });
 
-                killed += 1;
-            }
+            killed += 1;
         }
     }
 

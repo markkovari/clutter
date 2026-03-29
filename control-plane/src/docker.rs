@@ -160,18 +160,16 @@ impl AgentContainer {
                 "-w",
             ])
             .output()
+            && output.status.success()
         {
-            if output.status.success() {
-                let creds = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !creds.is_empty() {
-                    let creds_path =
-                        std::env::temp_dir().join(format!("clutter-creds-{name}.json"));
-                    if std::fs::write(&creds_path, &creds).is_ok() {
-                        binds.push(format!(
-                            "{}:/home/agent/.claude/.credentials.json:ro",
-                            creds_path.to_string_lossy()
-                        ));
-                    }
+            let creds = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !creds.is_empty() {
+                let creds_path = std::env::temp_dir().join(format!("clutter-creds-{name}.json"));
+                if std::fs::write(&creds_path, &creds).is_ok() {
+                    binds.push(format!(
+                        "{}:/home/agent/.claude/.credentials.json:ro",
+                        creds_path.to_string_lossy()
+                    ));
                 }
             }
         }
