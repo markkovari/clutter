@@ -148,16 +148,3 @@ pub async fn publish_task_available(nats_url: &str, task_id: &str) -> Result<()>
     Ok(())
 }
 
-#[allow(dead_code)]
-/// Subscribe to `tasks.available` and return the next message payload.
-/// Used by agent workers to wake up when a new task is enqueued.
-pub async fn wait_for_task(client: &Client) -> Result<String> {
-    let mut sub = client
-        .subscribe("tasks.available")
-        .await
-        .context("Failed to subscribe to tasks.available")?;
-    if let Some(msg) = sub.next().await {
-        return Ok(String::from_utf8_lossy(&msg.payload).into_owned());
-    }
-    anyhow::bail!("tasks.available subscription ended unexpectedly")
-}

@@ -96,12 +96,13 @@ pub struct AppState {
 )]
 pub struct ApiDoc;
 
-#[allow(dead_code)]
 /// Build the Axum router — exposed for integration tests.
+#[allow(dead_code)] // used via lib.rs in integration tests
 pub fn build_router(store: Arc<EventStore>, broadcaster: Broadcaster) -> Router {
     build_router_with_nats(store, broadcaster, None, None)
 }
 
+#[allow(dead_code)] // used via lib.rs in integration tests
 pub fn build_router_with_nats(
     store: Arc<EventStore>,
     broadcaster: Broadcaster,
@@ -192,25 +193,6 @@ pub fn build_router_full(
         .nest_service("/", ServeDir::new(serve_dir))
         .layer(CorsLayer::permissive())
         .with_state(state)
-}
-
-#[allow(dead_code)]
-pub async fn serve(
-    store: Arc<EventStore>,
-    broadcaster: Broadcaster,
-    port: u16,
-    nats_url: Option<String>,
-    resource_monitor: Option<ResourceMonitor>,
-) -> anyhow::Result<()> {
-    serve_with_backend(
-        store,
-        broadcaster,
-        port,
-        nats_url,
-        resource_monitor,
-        "docker".into(),
-    )
-    .await
 }
 
 pub async fn serve_with_backend(
@@ -1558,9 +1540,15 @@ async fn cluster_info(
     State(state): State<AppState>,
 ) -> Result<Json<crate::cluster::ClusterInfo>, (StatusCode, String)> {
     let info = if state.backend == "k8s" {
-        crate::cluster::get_cluster_info_k8s().await
+        #[cfg(feature = "k8s")]
+        { crate::cluster::get_cluster_info_k8s().await }
+        #[cfg(not(feature = "k8s"))]
+        { Err(anyhow::anyhow!("K8s support not compiled")) }
     } else {
-        crate::cluster::get_cluster_info_docker().await
+        #[cfg(feature = "docker")]
+        { crate::cluster::get_cluster_info_docker().await }
+        #[cfg(not(feature = "docker"))]
+        { Err(anyhow::anyhow!("Docker support not compiled")) }
     };
     info.map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))

@@ -1,6 +1,8 @@
 //! Cluster information — node capacity, running agents, schedulable slots.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(feature = "k8s")]
+use anyhow::Context;
 use serde::Serialize;
 
 /// Agent resource requirements (conservative defaults).
@@ -50,6 +52,7 @@ pub struct AgentJobInfo {
 }
 
 /// Collect cluster info from Kubernetes API.
+#[cfg(feature = "k8s")]
 pub async fn get_cluster_info_k8s() -> Result<ClusterInfo> {
     let client = kube::Client::try_default()
         .await
@@ -201,6 +204,7 @@ pub async fn get_cluster_info_k8s() -> Result<ClusterInfo> {
 }
 
 /// Collect cluster info from Docker (simpler — just host info + containers).
+#[cfg(feature = "docker")]
 pub async fn get_cluster_info_docker() -> Result<ClusterInfo> {
     let sys = sysinfo::System::new_all();
 
@@ -284,6 +288,7 @@ fn hostname() -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
+#[cfg(feature = "k8s")]
 fn parse_cpu(qty: Option<&k8s_openapi::apimachinery::pkg::api::resource::Quantity>) -> u64 {
     let s = match qty {
         Some(q) => &q.0,
@@ -299,6 +304,7 @@ fn parse_cpu(qty: Option<&k8s_openapi::apimachinery::pkg::api::resource::Quantit
     }
 }
 
+#[cfg(feature = "k8s")]
 fn parse_memory_mb(qty: Option<&k8s_openapi::apimachinery::pkg::api::resource::Quantity>) -> u64 {
     let s = match qty {
         Some(q) => &q.0,

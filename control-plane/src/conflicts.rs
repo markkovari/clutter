@@ -24,6 +24,7 @@ impl ConflictTracker {
     }
 
     /// Return pairs of (agent_a, agent_b, overlapping_files) for any conflicts.
+    #[allow(dead_code)] // used via lib.rs in integration tests
     pub fn conflicts(&self) -> Vec<(String, String, Vec<String>)> {
         let agents: Vec<_> = self.agent_files.iter().collect();
         let mut result = Vec::new();
@@ -47,7 +48,7 @@ impl ConflictTracker {
         result
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code)] // used via lib.rs in integration tests
     pub fn is_empty(&self) -> bool {
         self.agent_files.is_empty()
     }

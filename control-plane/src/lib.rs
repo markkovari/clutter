@@ -1,10 +1,13 @@
 // Public API for integration tests
+pub use clutter_core;
 pub mod broadcast;
 pub mod cluster;
 pub mod conflicts;
 pub mod dashboard;
+#[cfg(feature = "docker")]
 pub mod docker;
 pub mod events;
+#[cfg(feature = "k8s")]
 pub mod k8s;
 pub mod nats;
 pub mod pr;
@@ -13,3 +16,4 @@ pub mod scaler;
 pub mod state;
 pub mod store;
 pub mod tasks;
+pub mod worker;

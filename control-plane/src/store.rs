@@ -34,7 +34,7 @@ impl EventStore {
         Ok(Self { db })
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code)] // used via lib.rs in integration tests
     /// Connect to a file-backed SurrealDB instance (for testing).
     ///
     /// Creates a temporary directory and opens a `surrealkv://` database there.
@@ -463,8 +463,8 @@ impl EventStore {
     }
 
     /// Mark a task as in_progress.
+    #[allow(dead_code)] // used via lib.rs in integration tests
     pub async fn start_task(&self, task_id: &str, agent_id: &str) -> Result<()> {
-        // Inline string values; use time::now() for datetime (kv-mem rejects string datetime literals)
         let agent_escaped = agent_id.replace('\'', "\\'");
         let q = format!(
             "UPDATE tasks SET status = 'in_progress', claimed_by = '{agent_escaped}', updated_at = time::now() WHERE meta::id(id) = '{task_id}'"

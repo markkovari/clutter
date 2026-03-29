@@ -1010,6 +1010,7 @@ dependencies = [
  "anyhow",
  "async-nats",
  "chrono",
+ "clutter-core",
  "reqwest",
  "serde",
  "serde_json",
@@ -1028,6 +1029,7 @@ dependencies = [
  "bollard",
  "chrono",
  "clap",
+ "clutter-core",
  "futures-util",
  "http",
  "k8s-openapi",
@@ -1050,6 +1052,16 @@ dependencies = [
  "utoipa",
  "utoipa-axum",
  "uuid",
+]
+
+[[package]]
+name = "clutter-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5363,7 +5375,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
