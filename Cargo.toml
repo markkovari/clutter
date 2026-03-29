@@ -41,7 +41,6 @@ tokio-tungstenite = "0.21"
 tokio-stream = { version = "0.1", features = ["sync"] }
 uuid = { version = "1", features = ["v4"] }
 sysinfo = "0.33"
-openssl = { version = "0.10", features = ["vendored"] }
 tempfile = "3"
 tar = "0.4"
 http = "1"
