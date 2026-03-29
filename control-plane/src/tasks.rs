@@ -59,6 +59,9 @@ pub struct Task {
     /// Max Claude turns for this task (0 = use global default of 30).
     #[serde(default, deserialize_with = "deser_u32_or_null")]
     pub max_turns: u32,
+    /// Wall-clock seconds the task ran (set on completion).
+    #[serde(default, deserialize_with = "deser_u32_or_null")]
+    pub duration_secs: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -113,6 +116,7 @@ impl Task {
             attempts: 0,
             max_attempts: 3,
             max_turns: 0,
+            duration_secs: 0,
             created_at: now,
             updated_at: now,
         }

@@ -90,6 +90,7 @@ impl EventStore {
             "DEFINE FIELD IF NOT EXISTS attempts ON tasks TYPE int DEFAULT 0",
             "DEFINE FIELD IF NOT EXISTS max_attempts ON tasks TYPE int DEFAULT 3",
             "DEFINE FIELD IF NOT EXISTS max_turns ON tasks TYPE int DEFAULT 0",
+            "DEFINE FIELD IF NOT EXISTS duration_secs ON tasks TYPE int DEFAULT 0",
             "DEFINE FIELD IF NOT EXISTS created_at ON tasks TYPE datetime",
             "DEFINE FIELD IF NOT EXISTS updated_at ON tasks TYPE datetime",
             "DEFINE TABLE IF NOT EXISTS knowledge SCHEMAFULL",
@@ -366,6 +367,7 @@ impl EventStore {
                 attempts = 0,
                 max_attempts = {max_attempts},
                 max_turns = {max_turns},
+                duration_secs = 0,
                 created_at = time::now(),
                 updated_at = time::now()",
             max_attempts = task.max_attempts,
@@ -383,7 +385,7 @@ impl EventStore {
             self.db
                 .query(
                     "SELECT meta::id(id) AS id, description, repo_url, project_id, status, claimed_by, result,
-                            branch_name, pr_url, attempts, max_attempts, max_turns, created_at, updated_at
+                            branch_name, pr_url, attempts, max_attempts, max_turns, duration_secs, created_at, updated_at
                      FROM tasks WHERE status = $status ORDER BY created_at ASC",
                 )
                 .bind(("status", s.to_string()))
@@ -393,7 +395,7 @@ impl EventStore {
             self.db
                 .query(
                     "SELECT meta::id(id) AS id, description, repo_url, project_id, status, claimed_by, result,
-                            branch_name, pr_url, attempts, max_attempts, max_turns, created_at, updated_at
+                            branch_name, pr_url, attempts, max_attempts, max_turns, duration_secs, created_at, updated_at
                      FROM tasks ORDER BY created_at ASC",
                 )
                 .await
@@ -477,6 +479,15 @@ impl EventStore {
             "UPDATE tasks SET status = 'done', result = {result_lit}, branch_name = {branch_lit}, pr_url = {pr_lit}, updated_at = time::now() WHERE meta::id(id) = '{task_id}'"
         );
         self.db.query(&q).await.context("Failed to complete task")?;
+        Ok(())
+    }
+
+    /// Set the duration in seconds for a completed task.
+    pub async fn set_task_duration(&self, task_id: &str, duration_secs: u32) -> Result<()> {
+        let q = format!(
+            "UPDATE tasks SET duration_secs = {duration_secs} WHERE meta::id(id) = '{task_id}'"
+        );
+        self.db.query(&q).await.context("Failed to set duration")?;
         Ok(())
     }
 
@@ -829,6 +840,9 @@ impl EventStore {
             .filter(|k| k.project_id.as_deref() == Some(project_id))
             .count() as u32;
 
+        let total_duration: u32 = tasks.iter().map(|t| t.duration_secs).sum();
+        let avg_duration = if done > 0 { total_duration / done } else { 0 };
+
         Ok(ProjectStats {
             tasks_total: tasks.len() as u32,
             tasks_open: open,
@@ -836,6 +850,8 @@ impl EventStore {
             tasks_done: done,
             tasks_failed: failed,
             knowledge_count,
+            total_duration_secs: total_duration,
+            avg_duration_secs: avg_duration,
         })
     }
 
@@ -918,6 +934,8 @@ pub struct ProjectStats {
     pub tasks_done: u32,
     pub tasks_failed: u32,
     pub knowledge_count: u32,
+    pub total_duration_secs: u32,
+    pub avg_duration_secs: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

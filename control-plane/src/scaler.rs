@@ -299,6 +299,7 @@ async fn scalable_agent_worker(
         );
 
         info!(agent = %agent_id, task = %task_id, desc = %task.description, "Claimed task");
+        let task_start = std::time::Instant::now();
 
         // Broadcast agent status so the dashboard shows it
         let _ = broadcaster.send(crate::broadcast::WsEvent::AgentStatus {
@@ -418,7 +419,9 @@ async fn scalable_agent_worker(
 
         match poll_result {
             Ok(()) => {
-                info!(agent = %agent_id, task = %task_id, "Task completed");
+                let duration = task_start.elapsed().as_secs() as u32;
+                info!(agent = %agent_id, task = %task_id, duration_secs = duration, "Task completed");
+                let _ = store.set_task_duration(&task_id, duration).await;
                 let knowledge_content = format!(
                     "Task '{}' completed by {}. Branch: {}",
                     task.description, agent_id, branch
