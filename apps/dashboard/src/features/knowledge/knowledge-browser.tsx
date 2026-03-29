@@ -119,6 +119,19 @@ export function KnowledgeBrowser() {
                     {chunk.content}
                   </p>
                   <div className="mt-2 flex gap-2 flex-wrap items-center">
+                    {chunk.kind && (
+                      <Badge
+                        variant={
+                          chunk.kind === "build_recipe" ? "claimed"
+                          : chunk.kind === "error_fix" ? "in_progress"
+                          : chunk.kind === "convention" ? "done"
+                          : "default"
+                        }
+                        className="text-[10px] px-1.5 py-0"
+                      >
+                        {chunk.kind.replace("_", " ")}
+                      </Badge>
+                    )}
                     {chunk.agent_id && (
                       <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                         <RoleIcon role={chunk.role} />

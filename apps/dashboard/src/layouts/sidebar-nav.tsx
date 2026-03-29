@@ -19,6 +19,7 @@ function NavItem({
   label,
   count,
   active,
+  pulse,
   onClick,
   variant,
 }: {
@@ -26,6 +27,7 @@ function NavItem({
   label: string;
   count?: number;
   active: boolean;
+  pulse?: boolean;
   onClick: () => void;
   variant?: "destructive";
 }) {
@@ -40,10 +42,22 @@ function NavItem({
         variant === "destructive" && !active && "text-destructive/70 hover:text-destructive",
       )}
     >
-      <Icon className="w-4 h-4 shrink-0" />
+      <div className="relative shrink-0">
+        <Icon className="w-4 h-4" />
+        {pulse && (
+          <span className="absolute -top-0.5 -right-0.5 w-2 h-2 bg-success rounded-full animate-pulse" />
+        )}
+      </div>
       <span className="truncate">{label}</span>
       {count !== undefined && count > 0 && (
-        <span className="ml-auto text-xs bg-muted rounded-full px-1.5 py-0.5">{count}</span>
+        <span
+          className={cn(
+            "ml-auto text-xs rounded-full px-1.5 py-0.5",
+            variant === "destructive" ? "bg-red-950/60 text-destructive" : "bg-muted",
+          )}
+        >
+          {count}
+        </span>
       )}
     </button>
   );
@@ -65,7 +79,9 @@ export function SidebarNav({
       {/* Projects section */}
       <div className="mb-2">
         <div className="flex items-center justify-between mb-1 px-1">
-          <span className="text-[10px] uppercase tracking-widest text-muted-foreground font-medium">Projects</span>
+          <span className="text-[10px] uppercase tracking-widest text-muted-foreground font-medium">
+            Projects
+          </span>
           <button
             onClick={onNewProject}
             className="text-muted-foreground hover:text-foreground cursor-pointer"
@@ -96,14 +112,13 @@ export function SidebarNav({
         )}
       </div>
 
-      {/* Divider */}
       <div className="border-b my-1" />
 
-      {/* Nav items */}
       <NavItem
         icon={Bot}
         label="Agents"
         count={agentCount}
+        pulse={agentCount > 0}
         active={activeView === "agents"}
         onClick={() => onChangeView("agents")}
       />
