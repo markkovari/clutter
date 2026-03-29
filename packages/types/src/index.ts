@@ -18,6 +18,7 @@ export interface Task {
   branch_name: string | null;
   pr_url: string | null;
   max_turns: number;
+  duration_secs: number;
   created_at: string;
   updated_at: string;
 }
@@ -74,6 +75,8 @@ export interface ProjectStats {
   tasks_done: number;
   tasks_failed: number;
   knowledge_count: number;
+  total_duration_secs: number;
+  avg_duration_secs: number;
 }
 
 export interface TaskTemplate {

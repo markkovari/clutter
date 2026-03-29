@@ -991,6 +991,34 @@ async fn step_ci_fix_loop(
             if all_passed {
                 state.log("CI passed!");
                 state.add_step(&format!("ci.wait.{round}"), "success", None, None);
+
+                // Auto-merge if AUTO_MERGE env is set
+                if std::env::var("AUTO_MERGE").unwrap_or_default() == "true" {
+                    state.log("Auto-merging PR...");
+                    let merge_out = cmd::run(
+                        "gh",
+                        &[
+                            "pr",
+                            "merge",
+                            &config.git_branch,
+                            "--squash",
+                            "--delete-branch",
+                        ],
+                        Some(repo_dir),
+                    )
+                    .await;
+                    match merge_out {
+                        Ok(o) if o.success => state.log("PR auto-merged"),
+                        Ok(o) => state.log(&format!(
+                            "Auto-merge failed: {}",
+                            o.stderr.chars().take(100).collect::<String>()
+                        )),
+                        Err(e) => state.log(&format!("Auto-merge error: {e}")),
+                    }
+                } else {
+                    state.log("CI green — PR ready for review");
+                }
+
                 break true;
             } else {
                 // CI failed — collect failure info
@@ -1048,19 +1076,34 @@ async fn step_ci_fix_loop(
             Err(_) => "Could not fetch CI logs".to_string(),
         };
 
+        // Query knowledge for known error fixes before asking Claude
+        let known_fixes = query_error_fixes(config, &failure_logs).await;
+        let known_fixes_context = if known_fixes.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\nKnown fixes from previous agents:\n{}\n\nTry these fixes first.",
+                known_fixes
+            )
+        };
+
         let fix_prompt = format!(
             "The CI checks failed on the PR for branch '{}'. Fix the failures.\n\n\
              Failed CI output:\n{}\n\n\
              Repository: {}\n\
-             Round {round} of {MAX_CI_ROUNDS}.\n\n\
+             Round {round} of {MAX_CI_ROUNDS}.{}\n\n\
              Diagnose and fix the CI failures. Make minimal changes.",
             config.git_branch,
             failure_logs,
             repo_dir.display(),
+            known_fixes_context,
         );
 
-        if let Ok(_response) = run_claude(repo_dir, &fix_prompt, nats).await {
+        if let Ok(response) = run_claude(repo_dir, &fix_prompt, nats).await {
             state.add_step(&format!("ci.fix.{round}"), "success", None, None);
+
+            // Store error+fix pair in knowledge for future agents
+            store_error_fix(config, &failure_logs, &response).await;
 
             // Commit and push the fix
             let _ = cmd::run("git", &["add", "-A"], Some(repo_dir)).await;
@@ -1079,6 +1122,96 @@ async fn step_ci_fix_loop(
             return;
         }
     }
+}
+
+// ── Error learning ───────────────────────────────────────────────────────────
+
+/// Query knowledge for known fixes matching this error pattern.
+async fn query_error_fixes(config: &Config, error_output: &str) -> String {
+    if config.control_plane_url.is_empty() {
+        return String::new();
+    }
+    // Extract a short error signature for search
+    let signature: String = error_output
+        .lines()
+        .filter(|l| {
+            let lower = l.to_lowercase();
+            lower.contains("error") || lower.contains("fail") || lower.contains("warning")
+        })
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if signature.is_empty() {
+        return String::new();
+    }
+
+    let encoded = urlencoded(&signature);
+    let url = format!(
+        "{}/api/knowledge/search?q={}&limit=3",
+        config.control_plane_url, encoded
+    );
+    match reqwest::get(&url).await {
+        Ok(resp) => {
+            let chunks: Vec<serde_json::Value> = resp.json().await.unwrap_or_default();
+            chunks
+                .iter()
+                .filter(|c| c.get("kind").and_then(|k| k.as_str()) == Some("error_fix"))
+                .map(|c| c.get("content").and_then(|v| v.as_str()).unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n---\n")
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// Store an error+fix pair in knowledge for future agents.
+async fn store_error_fix(config: &Config, error_output: &str, fix_description: &str) {
+    if config.control_plane_url.is_empty() {
+        return;
+    }
+    // Extract error signature (first 3 error lines)
+    let error_sig: String = error_output
+        .lines()
+        .filter(|l| {
+            let lower = l.to_lowercase();
+            lower.contains("error") || lower.contains("fail")
+        })
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    if error_sig.is_empty() {
+        return;
+    }
+
+    let fix_summary: String = fix_description
+        .lines()
+        .take(5)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let content = serde_json::json!({
+        "error_pattern": error_sig,
+        "fix": fix_summary,
+    })
+    .to_string();
+
+    let knowledge = serde_json::json!({
+        "content": content,
+        "source": "ci_fix",
+        "tags": ["error_fix", "ci"],
+        "agent_id": config.agent_id,
+        "role": "system",
+        "kind": "error_fix",
+    });
+
+    let client = reqwest::Client::new();
+    let _ = client
+        .post(format!("{}/api/knowledge", config.control_plane_url))
+        .json(&knowledge)
+        .send()
+        .await;
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
