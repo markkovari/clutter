@@ -301,3 +301,54 @@ async fn run_backend(
         anyhow::bail!("Docker support not compiled — rebuild with `--features docker`");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_branch_slug_simple() {
+        assert_eq!(branch_slug("fix login bug"), "fix-login-bug");
+    }
+
+    #[test]
+    fn test_branch_slug_special_chars() {
+        // trailing dashes are trimmed by trim_matches('-')
+        assert_eq!(branch_slug("fix: the bug (urgent!)"), "fix--the-bug--urgent");
+    }
+
+    #[test]
+    fn test_branch_slug_truncation() {
+        let input = "a]".repeat(30); // 60 chars
+        let result = branch_slug(&input);
+        assert!(result.len() <= 40, "slug length {} exceeds 40", result.len());
+    }
+
+    #[test]
+    fn test_branch_slug_trim_dashes() {
+        assert_eq!(branch_slug("!!hello world!!"), "hello-world");
+    }
+
+    #[test]
+    fn test_branch_slug_empty() {
+        assert_eq!(branch_slug(""), "");
+    }
+
+    #[test]
+    fn test_branch_slug_unicode() {
+        // Rust's is_alphanumeric() treats CJK as alphanumeric, so they
+        // are kept (lowercased is a no-op for CJK). The space becomes a dash.
+        let result = branch_slug("修复 bug");
+        assert_eq!(result, "修复-bug");
+    }
+
+    #[test]
+    fn test_branch_slug_all_special() {
+        assert_eq!(branch_slug("!@#$%^"), "");
+    }
+
+    #[test]
+    fn test_branch_slug_uppercase() {
+        assert_eq!(branch_slug("Fix THE Bug"), "fix-the-bug");
+    }
+}

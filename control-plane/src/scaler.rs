@@ -212,6 +212,167 @@ impl AgentPool {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::broadcast::new_broadcaster;
+    use crate::resources::ResourceMonitor;
+    use crate::store::EventStore;
+
+    fn test_config() -> ScalerConfig {
+        ScalerConfig {
+            min_agents: 1,
+            max_agents: 10,
+            image: "test:latest".into(),
+            backend: "docker".into(),
+            default_repo: "https://github.com/test/repo".into(),
+            volumes: vec![],
+            nats_url: "nats://localhost:4222".into(),
+            control_plane_url: "http://localhost:7700".into(),
+            max_cpu_pct: 80,
+            poll_interval: Duration::from_secs(5),
+            instance_id: "test-inst".into(),
+        }
+    }
+
+    async fn make_pool() -> (Arc<AgentPool>, tempfile::TempDir) {
+        let (store, dir) = EventStore::connect_temp().await.unwrap();
+        let broadcaster = new_broadcaster();
+        let monitor = ResourceMonitor::new();
+        let pool = AgentPool::new(test_config(), Arc::new(store), broadcaster, monitor);
+        (pool, dir)
+    }
+
+    #[tokio::test]
+    async fn test_spawn_agent_unique_ids() {
+        let (pool, _dir) = make_pool().await;
+
+        let id1 = pool.spawn_agent().await;
+        let id2 = pool.spawn_agent().await;
+        let id3 = pool.spawn_agent().await;
+
+        // All IDs must be unique
+        assert_ne!(id1, id2);
+        assert_ne!(id2, id3);
+        assert_ne!(id1, id3);
+
+        // All follow the naming pattern
+        assert_eq!(id1, "test-inst-agent-1");
+        assert_eq!(id2, "test-inst-agent-2");
+        assert_eq!(id3, "test-inst-agent-3");
+    }
+
+    #[tokio::test]
+    async fn test_active_count_excludes_finished() {
+        let (pool, _dir) = make_pool().await;
+
+        // Spawn an agent whose worker will exit quickly because claim_task
+        // will fail (no real NATS/store). Insert a "fake" finished slot instead.
+        {
+            let mut agents = pool.agents.lock().await;
+            let (tx, _rx) = watch::channel(false);
+            // Spawn a task that finishes immediately
+            let handle = tokio::spawn(async {});
+            agents.insert("finished-agent".into(), AgentSlot { shutdown_tx: tx, handle });
+        }
+
+        // Give the spawned task a moment to complete
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Spawn a real (long-running) agent
+        let _live_id = pool.spawn_agent().await;
+
+        let count = pool.active_count().await;
+        // The finished agent should not be counted; only the live one should
+        assert_eq!(count, 1, "active_count should exclude finished agents");
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_finished_removes_done() {
+        let (pool, _dir) = make_pool().await;
+
+        // Insert two agents that finish immediately
+        {
+            let mut agents = pool.agents.lock().await;
+            for name in ["done-1", "done-2"] {
+                let (tx, _rx) = watch::channel(false);
+                let handle = tokio::spawn(async {});
+                agents.insert(name.into(), AgentSlot { shutdown_tx: tx, handle });
+            }
+        }
+
+        // Let the tasks complete
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        pool.cleanup_finished().await;
+
+        let agents = pool.agents.lock().await;
+        assert!(
+            agents.is_empty(),
+            "cleanup_finished should remove all done agents, but {} remain",
+            agents.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_drain_one_signals_shutdown() {
+        let (pool, _dir) = make_pool().await;
+
+        // Insert two long-running agents manually so we control the shutdown_rx
+        let (tx1, rx1) = watch::channel(false);
+        let (tx2, rx2) = watch::channel(false);
+
+        let rx1_clone = rx1.clone();
+        let rx2_clone = rx2.clone();
+
+        {
+            let mut agents = pool.agents.lock().await;
+            // Use names that sort so we know which is "highest"
+            agents.insert(
+                "test-inst-agent-1".into(),
+                AgentSlot {
+                    shutdown_tx: tx1,
+                    handle: tokio::spawn(async move {
+                        let mut rx = rx1_clone;
+                        rx.changed().await.ok();
+                    }),
+                },
+            );
+            agents.insert(
+                "test-inst-agent-2".into(),
+                AgentSlot {
+                    shutdown_tx: tx2,
+                    handle: tokio::spawn(async move {
+                        let mut rx = rx2_clone;
+                        rx.changed().await.ok();
+                    }),
+                },
+            );
+        }
+
+        let drained = pool.drain_one().await;
+        assert!(drained.is_some(), "drain_one should return an agent id");
+
+        let drained_id = drained.unwrap();
+        // The highest-numbered agent should be drained
+        assert_eq!(drained_id, "test-inst-agent-2");
+
+        // The shutdown signal should have been sent to agent-2
+        assert!(
+            *rx2.borrow(),
+            "shutdown signal should be true for the drained agent"
+        );
+        // agent-1 should NOT have been signaled
+        assert!(
+            !*rx1.borrow(),
+            "agent-1 should not have received a shutdown signal"
+        );
+    }
+}
+
 /// Agent worker that respects a shutdown signal.
 /// Same logic as the existing `agent_worker` in main.rs but with a
 /// shutdown channel — when signaled, finishes the current task then exits.

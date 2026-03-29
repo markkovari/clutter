@@ -91,24 +91,7 @@ impl AgentContainer {
             let ssh_config_path = std::env::temp_dir().join(format!("clutter-ssh-{name}"));
             if let Ok(host_config) = std::fs::read_to_string(ssh_dir.join("config")) {
                 let home_str = home.to_string_lossy();
-                let container_config: String = host_config
-                    .lines()
-                    .filter(|line| {
-                        let trimmed = line.trim().to_lowercase();
-                        // Strip macOS-only directives and host-specific includes
-                        !(trimmed.starts_with("usekeychain")
-                            || trimmed.starts_with("addkeystoagent")
-                            || trimmed.starts_with("include")
-                            || (trimmed.starts_with('#') && trimmed.contains("orbstack")))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let container_config = container_config.replace(&*home_str, "/home/agent");
-                // Rewrite ~/.ssh → /home/agent/.ssh-host (tilde form used in most configs)
-                let container_config = container_config.replace("~/.ssh", "/home/agent/.ssh-host");
-                // Also fix absolute paths that reference .ssh directly
-                let container_config =
-                    container_config.replace("/home/agent/.ssh/", "/home/agent/.ssh-host/");
+                let container_config = rewrite_ssh_config(&host_config, &home_str);
                 let _ = std::fs::write(&ssh_config_path, container_config);
                 binds.push(format!(
                     "{}:/home/agent/.ssh/config:ro",
@@ -310,5 +293,83 @@ impl AgentContainer {
 
         // Stream ended without a result — treat as exit code 0
         Ok(0)
+    }
+}
+
+/// Rewrite an SSH config for use inside a container.
+///
+/// Strips macOS-only directives (`UseKeychain`, `AddKeysToAgent`, `Include`,
+/// OrbStack comments) and rewrites home-relative paths so they resolve inside
+/// the container at `/home/agent`.
+pub fn rewrite_ssh_config(host_config: &str, home_dir: &str) -> String {
+    let filtered: String = host_config
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim().to_lowercase();
+            // Strip macOS-only directives and host-specific includes
+            !(trimmed.starts_with("usekeychain")
+                || trimmed.starts_with("addkeystoagent")
+                || trimmed.starts_with("include")
+                || (trimmed.starts_with('#') && trimmed.contains("orbstack")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let result = filtered.replace(home_dir, "/home/agent");
+    // Rewrite ~/.ssh -> /home/agent/.ssh-host (tilde form used in most configs)
+    let result = result.replace("~/.ssh", "/home/agent/.ssh-host");
+    // Also fix absolute paths that reference .ssh directly
+    result.replace("/home/agent/.ssh/", "/home/agent/.ssh-host/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ssh_rewrite_strips_usekeychain() {
+        let input = "Host *\n  UseKeychain yes\n  IdentityFile ~/.ssh/id_ed25519";
+        let result = rewrite_ssh_config(input, "/Users/mark");
+        assert!(
+            !result.contains("UseKeychain"),
+            "UseKeychain should be stripped"
+        );
+    }
+
+    #[test]
+    fn test_ssh_rewrite_strips_addkeystoagent() {
+        let input = "Host *\n  AddKeysToAgent yes\n  IdentityFile ~/.ssh/id_ed25519";
+        let result = rewrite_ssh_config(input, "/Users/mark");
+        assert!(
+            !result.contains("AddKeysToAgent"),
+            "AddKeysToAgent should be stripped"
+        );
+    }
+
+    #[test]
+    fn test_ssh_rewrite_strips_include() {
+        let input = "Include ~/.ssh/config.d/*\nHost *\n  IdentityFile ~/.ssh/id_ed25519";
+        let result = rewrite_ssh_config(input, "/Users/mark");
+        assert!(!result.contains("Include"), "Include should be stripped");
+    }
+
+    #[test]
+    fn test_ssh_rewrite_preserves_normal_lines() {
+        let input = "Host *\n  IdentityFile ~/.ssh/id_ed25519";
+        let result = rewrite_ssh_config(input, "/Users/mark");
+        assert!(result.contains("Host *"), "Host line should be preserved");
+        assert!(
+            result.contains("IdentityFile"),
+            "IdentityFile line should be preserved"
+        );
+    }
+
+    #[test]
+    fn test_ssh_rewrite_case_insensitive() {
+        let input = "Host *\n  USEKEYCHAIN yes\n  IdentityFile ~/.ssh/id_ed25519";
+        let result = rewrite_ssh_config(input, "/Users/mark");
+        assert!(
+            !result.contains("USEKEYCHAIN"),
+            "USEKEYCHAIN (uppercase) should be stripped"
+        );
     }
 }
