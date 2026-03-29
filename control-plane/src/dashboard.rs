@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::{
     Router,
@@ -31,6 +32,8 @@ pub struct AppState {
     pub resource_monitor: Option<ResourceMonitor>,
     /// Container backend: "docker" or "k8s"
     pub backend: String,
+    /// Instant when the server started (for uptime calculation).
+    pub started_at: Instant,
 }
 
 // ── OpenAPI specification ────────────────────────────────────────────────────
@@ -52,7 +55,7 @@ pub struct AppState {
         list_knowledge, create_knowledge, search_knowledge, semantic_search,
         browse_knowledge, delete_knowledge,
         ingest_conversation, kill_agent, metrics, stats, cluster_info, health,
-        openapi_spec,
+        health_deep, openapi_spec,
     ),
     components(schemas(
         crate::tasks::Task, crate::tasks::TaskStatus, crate::tasks::Project,
@@ -66,7 +69,7 @@ pub struct AppState {
         CreateTaskBody, CreateProjectBody, UpdateProjectBody, CreateProjectTaskBody,
         CreateTemplateBody, PatchTaskBody, UpdateTaskBody, CreateKnowledgeBody,
         ConversationTurn, BrowseResponse, IdResponse, HealthResponse,
-        KillAgentResponse,
+        DeepHealthResponse, DeepHealthServices, ServiceCheck, KillAgentResponse,
     )),
     tags(
         (name = "tasks", description = "Task management — create, list, update, and lifecycle operations"),
@@ -114,6 +117,7 @@ pub fn build_router_full(
         nats_url,
         resource_monitor,
         backend,
+        started_at: Instant::now(),
     };
 
     // Serve static files from ./static if the directory exists, falling back
@@ -170,6 +174,7 @@ pub fn build_router_full(
         .route("/api/stats", get(stats))
         .route("/api/cluster", get(cluster_info))
         .route("/api/health", get(health))
+        .route("/api/health/deep", get(health_deep))
         .route("/api/openapi.json", get(openapi_spec))
         .nest_service("/", ServeDir::new(serve_dir))
         .layer(CorsLayer::permissive())
@@ -265,6 +270,28 @@ struct IdResponse {
 #[derive(Serialize, utoipa::ToSchema)]
 struct HealthResponse {
     status: String,
+}
+
+/// Individual service check result.
+#[derive(Serialize, utoipa::ToSchema)]
+struct ServiceCheck {
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// Deep health check response with per-service status and uptime.
+#[derive(Serialize, utoipa::ToSchema)]
+struct DeepHealthResponse {
+    status: String,
+    uptime_seconds: u64,
+    services: DeepHealthServices,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+struct DeepHealthServices {
+    surrealdb: ServiceCheck,
+    nats: ServiceCheck,
 }
 
 /// Response from killing an agent.
@@ -1361,6 +1388,120 @@ async fn stats(
 )]
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({"status": "ok"}))
+}
+
+/// Deep health check — verifies SurrealDB and NATS connectivity and reports uptime.
+#[utoipa::path(
+    get,
+    path = "/api/health/deep",
+    tag = "system",
+    responses(
+        (status = 200, description = "All services healthy", body = DeepHealthResponse),
+        (status = 503, description = "One or more services degraded", body = DeepHealthResponse)
+    )
+)]
+async fn health_deep(State(state): State<AppState>) -> (StatusCode, Json<DeepHealthResponse>) {
+    let uptime_seconds = state.started_at.elapsed().as_secs();
+
+    // Check SurrealDB
+    let surrealdb_check = match state.store.ping().await {
+        Ok(()) => ServiceCheck {
+            status: "ok".into(),
+            error: None,
+        },
+        Err(e) => ServiceCheck {
+            status: "error".into(),
+            error: Some(e.to_string()),
+        },
+    };
+
+    // Check NATS
+    let nats_check = match &state.nats_url {
+        Some(url) => match crate::nats::connect(url).await {
+            Ok(client) => {
+                // Publish+subscribe round-trip test
+                let subject = "health.ping";
+                match client.subscribe(subject).await {
+                    Ok(mut sub) => {
+                        let payload: bytes::Bytes = "pong".into();
+                        match client.publish(subject, payload).await {
+                            Ok(()) => match client.flush().await {
+                                Ok(()) => {
+                                    match tokio::time::timeout(
+                                        std::time::Duration::from_secs(3),
+                                        sub.next(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Some(_)) => ServiceCheck {
+                                            status: "ok".into(),
+                                            error: None,
+                                        },
+                                        Ok(None) => ServiceCheck {
+                                            status: "error".into(),
+                                            error: Some(
+                                                "subscription ended unexpectedly".into(),
+                                            ),
+                                        },
+                                        Err(_) => ServiceCheck {
+                                            status: "error".into(),
+                                            error: Some(
+                                                "publish+subscribe round-trip timed out".into(),
+                                            ),
+                                        },
+                                    }
+                                }
+                                Err(e) => ServiceCheck {
+                                    status: "error".into(),
+                                    error: Some(format!("NATS flush failed: {e}")),
+                                },
+                            },
+                            Err(e) => ServiceCheck {
+                                status: "error".into(),
+                                error: Some(format!("NATS publish failed: {e}")),
+                            },
+                        }
+                    }
+                    Err(e) => ServiceCheck {
+                        status: "error".into(),
+                        error: Some(format!("NATS subscribe failed: {e}")),
+                    },
+                }
+            }
+            Err(e) => ServiceCheck {
+                status: "error".into(),
+                error: Some(format!("NATS connect failed: {e}")),
+            },
+        },
+        None => ServiceCheck {
+            status: "unconfigured".into(),
+            error: None,
+        },
+    };
+
+    let all_ok = surrealdb_check.status == "ok"
+        && (nats_check.status == "ok" || nats_check.status == "unconfigured");
+
+    let status_code = if all_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    let resp = DeepHealthResponse {
+        status: if all_ok {
+            "ok".into()
+        } else {
+            "degraded".into()
+        },
+        uptime_seconds,
+        services: DeepHealthServices {
+            surrealdb: surrealdb_check,
+            nats: nats_check,
+        },
+    };
+
+    (status_code, Json(resp))
 }
 
 /// Get cluster information — nodes, resource capacity, running agents, and schedulable slots.

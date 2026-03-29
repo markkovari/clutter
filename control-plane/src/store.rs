@@ -130,6 +130,17 @@ impl EventStore {
         Ok(())
     }
 
+    // ── Health ────────────────────────────────────────────────────────────────
+
+    /// Run a lightweight test query to verify SurrealDB connectivity.
+    pub async fn ping(&self) -> Result<()> {
+        self.db
+            .query("RETURN 1")
+            .await
+            .context("SurrealDB ping query failed")?;
+        Ok(())
+    }
+
     // ── Projects ──────────────────────────────────────────────────────────────
 
     pub async fn create_project(&self, project: &crate::tasks::Project) -> Result<String> {
