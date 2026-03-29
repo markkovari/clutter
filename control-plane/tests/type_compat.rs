@@ -100,7 +100,10 @@ fn test_ws_event_task_update_shape() {
 
     let v: Value = serde_json::to_value(&event).unwrap();
 
-    assert_eq!(v["type"], "task_update", "tagged enum discriminator must be 'task_update'");
+    assert_eq!(
+        v["type"], "task_update",
+        "tagged enum discriminator must be 'task_update'"
+    );
     assert_has_key(&v, "task_id");
     assert_has_key(&v, "status");
 }
@@ -169,7 +172,10 @@ fn test_task_status_serializes_as_snake_case() {
 
     // Verify all variants while we are here.
     assert_eq!(serde_json::to_value(&TaskStatus::Open).unwrap(), "open");
-    assert_eq!(serde_json::to_value(&TaskStatus::Claimed).unwrap(), "claimed");
+    assert_eq!(
+        serde_json::to_value(&TaskStatus::Claimed).unwrap(),
+        "claimed"
+    );
     assert_eq!(serde_json::to_value(&TaskStatus::Done).unwrap(), "done");
     assert_eq!(serde_json::to_value(&TaskStatus::Failed).unwrap(), "failed");
 }

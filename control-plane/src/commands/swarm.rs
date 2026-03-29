@@ -1,8 +1,5 @@
 use clutter_control_plane::{
-    broadcast::new_broadcaster,
-    conflicts::ConflictTracker,
-    store::EventStore,
-    worker,
+    broadcast::new_broadcaster, conflicts::ConflictTracker, store::EventStore, worker,
 };
 
 use anyhow::Result;
@@ -27,8 +24,7 @@ pub async fn execute(
     backend: String,
     task_timeout_mins: u64,
 ) -> Result<()> {
-    let store =
-        Arc::new(EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?);
+    let store = Arc::new(EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?);
 
     // Start NATS subscriber
     {
@@ -88,11 +84,7 @@ pub async fn execute(
     // Resource monitor for swarm mode
     let resource_monitor = clutter_control_plane::resources::ResourceMonitor::new();
     let metrics_backend = build_metrics_backend(&backend).await;
-    resource_monitor.spawn_collector(
-        Duration::from_secs(5),
-        broadcaster.clone(),
-        metrics_backend,
-    );
+    resource_monitor.spawn_collector(Duration::from_secs(5), broadcaster.clone(), metrics_backend);
 
     // Spawn up to `agent_count` workers; each worker loops claiming tasks
     let mut handles = Vec::new();
@@ -118,8 +110,16 @@ pub async fn execute(
                 backend: backend.to_string(),
                 control_plane_url: control_plane_url.to_string(),
             };
-            agent_worker(&agent_id, wc, store, tracker, broadcaster, max_cpu_pct, monitor)
-                .await;
+            agent_worker(
+                &agent_id,
+                wc,
+                store,
+                tracker,
+                broadcaster,
+                max_cpu_pct,
+                monitor,
+            )
+            .await;
         });
         handles.push(handle);
     }

@@ -101,7 +101,10 @@ async fn test_full_task_lifecycle() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "project create should return 200");
-    let project_id = body["id"].as_str().expect("project should have id").to_string();
+    let project_id = body["id"]
+        .as_str()
+        .expect("project should have id")
+        .to_string();
     assert!(!project_id.is_empty());
 
     // 2. Create a task in that project
@@ -111,7 +114,10 @@ async fn test_full_task_lifecycle() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "task create should return 200");
-    let task_id = body["id"].as_str().expect("task should have id").to_string();
+    let task_id = body["id"]
+        .as_str()
+        .expect("task should have id")
+        .to_string();
     assert!(!task_id.is_empty());
 
     // 3. Verify task appears in GET /api/tasks with status "open"
@@ -157,7 +163,10 @@ async fn test_full_task_lifecycle() {
     // 9. Verify GET /api/projects/{id}/stats reflects the completed task
     let (status, pstats) = get_json(&format!("{base}/api/projects/{project_id}/stats")).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(pstats["tasks_done"], 1, "project stats should show 1 done task");
+    assert_eq!(
+        pstats["tasks_done"], 1,
+        "project stats should show 1 done task"
+    );
 }
 
 // ── Test 2: Task failure and retry ───────────────────────────────────────────
@@ -175,7 +184,10 @@ async fn test_task_failure_and_retry() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let task_id = body["id"].as_str().expect("task should have id").to_string();
+    let task_id = body["id"]
+        .as_str()
+        .expect("task should have id")
+        .to_string();
 
     // Claim it
     let claimed = store
@@ -252,7 +264,10 @@ async fn test_costs_endpoint() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let project_id = body["id"].as_str().expect("project should have id").to_string();
+    let project_id = body["id"]
+        .as_str()
+        .expect("project should have id")
+        .to_string();
 
     // Create a task in that project
     let (status, body) = post_json(
@@ -261,7 +276,10 @@ async fn test_costs_endpoint() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let task_id = body["id"].as_str().expect("task should have id").to_string();
+    let task_id = body["id"]
+        .as_str()
+        .expect("task should have id")
+        .to_string();
 
     // Claim and complete, then set duration
     store.claim_task("cost-agent").await.expect("claim");

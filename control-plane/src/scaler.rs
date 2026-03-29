@@ -349,7 +349,13 @@ mod tests {
             let (tx, _rx) = watch::channel(false);
             // Spawn a task that finishes immediately
             let handle = tokio::spawn(async {});
-            agents.insert("finished-agent".into(), AgentSlot { shutdown_tx: tx, handle });
+            agents.insert(
+                "finished-agent".into(),
+                AgentSlot {
+                    shutdown_tx: tx,
+                    handle,
+                },
+            );
         }
 
         // Give the spawned task a moment to complete
@@ -373,7 +379,13 @@ mod tests {
             for name in ["done-1", "done-2"] {
                 let (tx, _rx) = watch::channel(false);
                 let handle = tokio::spawn(async {});
-                agents.insert(name.into(), AgentSlot { shutdown_tx: tx, handle });
+                agents.insert(
+                    name.into(),
+                    AgentSlot {
+                        shutdown_tx: tx,
+                        handle,
+                    },
+                );
             }
         }
 

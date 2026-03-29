@@ -1,10 +1,6 @@
 use clutter_control_plane::{
-    alerting::AlertEngine,
-    broadcast::new_broadcaster,
-    conflicts::ConflictTracker,
-    dashboard, scaler,
-    store::EventStore,
-    worker,
+    alerting::AlertEngine, broadcast::new_broadcaster, conflicts::ConflictTracker, dashboard,
+    scaler, store::EventStore, worker,
 };
 
 use anyhow::Result;
@@ -49,8 +45,7 @@ pub async fn execute(
         cleanup_orphaned_containers(&instance_id).await;
     }
 
-    let store =
-        Arc::new(EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?);
+    let store = Arc::new(EventStore::connect(&surreal_url, &surreal_user, &surreal_pass).await?);
     let broadcaster = new_broadcaster();
 
     // NATS subscriber — fan events out over WebSocket
@@ -100,11 +95,7 @@ pub async fn execute(
     // Resource monitor — K8s metrics when backend=k8s, Docker stats otherwise
     let resource_monitor = clutter_control_plane::resources::ResourceMonitor::new();
     let metrics_backend = build_metrics_backend(&backend).await;
-    resource_monitor.spawn_collector(
-        Duration::from_secs(5),
-        broadcaster.clone(),
-        metrics_backend,
-    );
+    resource_monitor.spawn_collector(Duration::from_secs(5), broadcaster.clone(), metrics_backend);
 
     // Save backend string for the serve call (before it moves into Arc)
     let backend_for_serve = backend.clone();
@@ -149,8 +140,16 @@ pub async fn execute(
                     backend: backend.to_string(),
                     control_plane_url: self_url.to_string(),
                 };
-                agent_worker(&agent_id, wc, store, tracker, broadcaster, max_cpu_pct, monitor)
-                    .await;
+                agent_worker(
+                    &agent_id,
+                    wc,
+                    store,
+                    tracker,
+                    broadcaster,
+                    max_cpu_pct,
+                    monitor,
+                )
+                .await;
             });
         }
     }
@@ -185,11 +184,7 @@ pub async fn execute(
 
     // Alert engine — reads webhook URL from CLUTTER_ALERT_WEBHOOK env var
     let webhook_url = std::env::var("CLUTTER_ALERT_WEBHOOK").ok();
-    let alert_engine = AlertEngine::new(
-        Arc::clone(&store),
-        resource_monitor.clone(),
-        webhook_url,
-    );
+    let alert_engine = AlertEngine::new(Arc::clone(&store), resource_monitor.clone(), webhook_url);
     let alert_engine_bg = alert_engine.clone();
     tokio::spawn(async move { alert_engine_bg.run().await });
     info!("Alert engine started");

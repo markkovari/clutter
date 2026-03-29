@@ -1,8 +1,5 @@
 use clutter_control_plane::{
-    broadcast::Broadcaster,
-    conflicts::ConflictTracker,
-    store::EventStore,
-    worker,
+    broadcast::Broadcaster, conflicts::ConflictTracker, store::EventStore, worker,
 };
 
 use futures_util::StreamExt as _;
@@ -25,7 +22,9 @@ pub async fn agent_worker(
     resource_monitor: clutter_control_plane::resources::ResourceMonitor,
 ) {
     // Connect to NATS for event-driven task dispatch (best-effort; falls back to polling)
-    let nats_client = clutter_control_plane::nats::connect(&config.nats_url).await.ok();
+    let nats_client = clutter_control_plane::nats::connect(&config.nats_url)
+        .await
+        .ok();
     let nats_sub: Option<async_nats::Subscriber> = match &nats_client {
         Some(c) => c.subscribe("tasks.available").await.ok(),
         None => {
@@ -70,9 +69,13 @@ pub async fn agent_worker(
 
 /// Build the appropriate metrics backend based on the configured backend string
 /// and available compiled features.
-pub async fn build_metrics_backend(backend: &str) -> clutter_control_plane::resources::MetricsBackend {
+pub async fn build_metrics_backend(
+    backend: &str,
+) -> clutter_control_plane::resources::MetricsBackend {
     #[cfg(feature = "k8s")]
-    if backend == "k8s" && let Ok(client) = kube::Client::try_default().await {
+    if backend == "k8s"
+        && let Ok(client) = kube::Client::try_default().await
+    {
         return clutter_control_plane::resources::MetricsBackend::Kubernetes(client);
     }
 

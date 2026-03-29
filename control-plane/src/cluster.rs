@@ -1,8 +1,8 @@
 //! Cluster information — node capacity, running agents, schedulable slots.
 
-use anyhow::Result;
 #[cfg(feature = "k8s")]
 use anyhow::Context;
+use anyhow::Result;
 use serde::Serialize;
 
 /// Agent resource requirements (conservative defaults).

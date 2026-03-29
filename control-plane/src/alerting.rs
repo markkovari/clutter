@@ -184,7 +184,10 @@ impl AlertEngine {
 
                 if state.consecutive_cpu_high >= 2 {
                     Some((
-                        format!("CPU at {cpu:.1}% (>{} for 2 consecutive checks)", rule.threshold),
+                        format!(
+                            "CPU at {cpu:.1}% (>{} for 2 consecutive checks)",
+                            rule.threshold
+                        ),
                         Severity::Critical,
                     ))
                 } else {
@@ -193,13 +196,11 @@ impl AlertEngine {
             }
             AlertCondition::HighFailureRate => {
                 let stats = self.store.get_stats().await.ok()?;
-                let total_completed =
-                    stats.tasks_done.saturating_add(stats.tasks_failed);
+                let total_completed = stats.tasks_done.saturating_add(stats.tasks_failed);
                 if total_completed == 0 {
                     return None;
                 }
-                let failure_pct =
-                    (stats.failures_24h as f64 / total_completed as f64) * 100.0;
+                let failure_pct = (stats.failures_24h as f64 / total_completed as f64) * 100.0;
                 if failure_pct > rule.threshold {
                     Some((
                         format!(
@@ -216,7 +217,10 @@ impl AlertEngine {
                 let open = self.store.count_open_tasks().await.ok()?;
                 if (open as f64) > rule.threshold {
                     Some((
-                        format!("Queue depth {open} open tasks (>{} threshold)", rule.threshold),
+                        format!(
+                            "Queue depth {open} open tasks (>{} threshold)",
+                            rule.threshold
+                        ),
                         Severity::Warn,
                     ))
                 } else {

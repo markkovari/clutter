@@ -82,7 +82,12 @@ pub(crate) async fn step_get_build_recipe(
         }
         Err(e) => {
             state.log(&format!("Recipe discovery failed: {e}"));
-            state.add_step("build_recipe", StepStatus::Failed, Some(e.to_string()), None);
+            state.add_step(
+                "build_recipe",
+                StepStatus::Failed,
+                Some(e.to_string()),
+                None,
+            );
             return String::new();
         }
     };

@@ -38,7 +38,12 @@ pub(crate) async fn step_docker_build(
     .await?;
 
     if !out.success {
-        state.add_step("docker.build", StepStatus::Failed, Some(out.stderr.clone()), None);
+        state.add_step(
+            "docker.build",
+            StepStatus::Failed,
+            Some(out.stderr.clone()),
+            None,
+        );
         nats.publish_event("docker.build", "failed", Some(&out.stderr))
             .await;
         bail!("Docker build failed: {}", out.stderr);

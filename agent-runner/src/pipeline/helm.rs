@@ -93,7 +93,12 @@ pub(crate) async fn step_helm_loop(
                 .await;
             state.log("Helm deploy failed");
         } else {
-            state.add_step(&format!("helm.deploy.{iteration}"), StepStatus::Success, None, None);
+            state.add_step(
+                &format!("helm.deploy.{iteration}"),
+                StepStatus::Success,
+                None,
+                None,
+            );
             nats.publish_event("helm.deploy", "success", None).await;
         }
 
@@ -140,7 +145,12 @@ pub(crate) async fn step_helm_loop(
         .unwrap_or_default();
 
         if test_out.success {
-            state.add_step(&format!("helm.test.{iteration}"), StepStatus::Success, None, None);
+            state.add_step(
+                &format!("helm.test.{iteration}"),
+                StepStatus::Success,
+                None,
+                None,
+            );
             nats.publish_event("helm.test", "success", None).await;
             state.log(&format!("Tests PASSED on iteration {iteration}"));
             return Ok(iteration);
@@ -183,7 +193,12 @@ pub(crate) async fn step_helm_loop(
         let fix_response = run_claude(repo_dir, &fix_prompt, nats)
             .await
             .unwrap_or_default();
-        state.add_step(&format!("claude.fix.{iteration}"), StepStatus::Success, None, None);
+        state.add_step(
+            &format!("claude.fix.{iteration}"),
+            StepStatus::Success,
+            None,
+            None,
+        );
         let fix_summary: String = fix_response.lines().take(2).collect::<Vec<_>>().join(" ");
         state.log(&format!("Fix: {fix_summary}"));
 

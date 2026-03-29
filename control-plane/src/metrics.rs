@@ -10,9 +10,24 @@ pub async fn render_metrics(store: &EventStore, monitor: &ResourceMonitor) -> St
     if let Ok(stats) = store.get_stats().await {
         out.push_str("# HELP clutter_tasks_total Total tasks by status\n");
         out.push_str("# TYPE clutter_tasks_total gauge\n");
-        push_metric(&mut out, "clutter_tasks_total", Some("open"), stats.tasks_open);
-        push_metric(&mut out, "clutter_tasks_total", Some("done"), stats.tasks_done);
-        push_metric(&mut out, "clutter_tasks_total", Some("failed"), stats.tasks_failed);
+        push_metric(
+            &mut out,
+            "clutter_tasks_total",
+            Some("open"),
+            stats.tasks_open,
+        );
+        push_metric(
+            &mut out,
+            "clutter_tasks_total",
+            Some("done"),
+            stats.tasks_done,
+        );
+        push_metric(
+            &mut out,
+            "clutter_tasks_total",
+            Some("failed"),
+            stats.tasks_failed,
+        );
         push_metric(
             &mut out,
             "clutter_tasks_total",
@@ -28,7 +43,11 @@ pub async fn render_metrics(store: &EventStore, monitor: &ResourceMonitor) -> St
 
         out.push_str("\n# HELP clutter_task_duration_seconds Average task duration\n");
         out.push_str("# TYPE clutter_task_duration_seconds gauge\n");
-        push_float(&mut out, "clutter_task_duration_seconds", stats.avg_duration_secs);
+        push_float(
+            &mut out,
+            "clutter_task_duration_seconds",
+            stats.avg_duration_secs,
+        );
 
         out.push_str("\n# HELP clutter_success_rate_24h Task success rate (24h window)\n");
         out.push_str("# TYPE clutter_success_rate_24h gauge\n");

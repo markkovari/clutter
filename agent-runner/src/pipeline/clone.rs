@@ -39,7 +39,12 @@ pub(crate) async fn step_clone(
         bail!("{}", out.stderr);
     }
 
-    state.add_step("clone", StepStatus::Success, None, Some(t0.elapsed().as_secs_f64()));
+    state.add_step(
+        "clone",
+        StepStatus::Success,
+        None,
+        Some(t0.elapsed().as_secs_f64()),
+    );
     nats.publish_event("clone", "success", None).await;
     state.log(&format!("Cloned {} OK", config.repo_url));
 

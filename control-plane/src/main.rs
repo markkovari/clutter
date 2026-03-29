@@ -338,18 +338,14 @@ async fn main() -> Result<()> {
             surreal_url,
             surreal_user,
             surreal_pass,
-        } => {
-            commands::query::execute(query, surreal_url, surreal_user, surreal_pass).await
-        }
+        } => commands::query::execute(query, surreal_url, surreal_user, surreal_pass).await,
 
         Commands::Tasks {
             task_cmd,
             surreal_url,
             surreal_user,
             surreal_pass,
-        } => {
-            commands::tasks::execute(task_cmd, surreal_url, surreal_user, surreal_pass).await
-        }
+        } => commands::tasks::execute(task_cmd, surreal_url, surreal_user, surreal_pass).await,
 
         Commands::Serve {
             port,

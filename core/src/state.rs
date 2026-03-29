@@ -195,7 +195,12 @@ mod tests {
     fn test_serialization_roundtrip() {
         let mut state = AgentState::new();
         state.add_step("build", StepStatus::Success, None, Some(2.0));
-        state.add_step("test", StepStatus::Failed, Some("assertion failed".into()), Some(0.3));
+        state.add_step(
+            "test",
+            StepStatus::Failed,
+            Some("assertion failed".into()),
+            Some(0.3),
+        );
         state.log("hello");
         state.status = AgentStatus::Running;
         state.iteration = 3;
@@ -212,7 +217,10 @@ mod tests {
         assert_eq!(AgentStatus::Starting.to_string(), "starting");
         assert_eq!(AgentStatus::Cloning.to_string(), "cloning");
         assert_eq!(AgentStatus::Running.to_string(), "running");
-        assert_eq!(AgentStatus::WaitingForInput.to_string(), "waiting_for_input");
+        assert_eq!(
+            AgentStatus::WaitingForInput.to_string(),
+            "waiting_for_input"
+        );
         assert_eq!(AgentStatus::Done.to_string(), "done");
         assert_eq!(AgentStatus::Failed.to_string(), "failed");
     }

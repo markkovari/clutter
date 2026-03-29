@@ -42,7 +42,12 @@ pub(crate) async fn step_git_commit_push(
         match commit_out {
             Ok(o) if o.success => state.add_step("git.commit", StepStatus::Success, None, None),
             Ok(o) => {
-                state.add_step("git.commit", StepStatus::Failed, Some(o.stderr.clone()), None);
+                state.add_step(
+                    "git.commit",
+                    StepStatus::Failed,
+                    Some(o.stderr.clone()),
+                    None,
+                );
                 warn!("Git commit failed: {}", o.stderr);
             }
             Err(e) => warn!("Git commit error: {e}"),

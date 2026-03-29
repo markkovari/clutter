@@ -1604,14 +1604,22 @@ async fn cluster_info(
 ) -> Result<Json<crate::cluster::ClusterInfo>, (StatusCode, String)> {
     let info = if state.backend == "k8s" {
         #[cfg(feature = "k8s")]
-        { crate::cluster::get_cluster_info_k8s().await }
+        {
+            crate::cluster::get_cluster_info_k8s().await
+        }
         #[cfg(not(feature = "k8s"))]
-        { Err(anyhow::anyhow!("K8s support not compiled")) }
+        {
+            Err(anyhow::anyhow!("K8s support not compiled"))
+        }
     } else {
         #[cfg(feature = "docker")]
-        { crate::cluster::get_cluster_info_docker().await }
+        {
+            crate::cluster::get_cluster_info_docker().await
+        }
         #[cfg(not(feature = "docker"))]
-        { Err(anyhow::anyhow!("Docker support not compiled")) }
+        {
+            Err(anyhow::anyhow!("Docker support not compiled"))
+        }
     };
     info.map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -1646,9 +1654,7 @@ async fn metrics(
 // ── Prometheus metrics ───────────────────────────────────────────────────────
 
 /// Prometheus-compatible `/metrics` endpoint that returns metrics in text format.
-async fn prometheus_metrics(
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+async fn prometheus_metrics(State(state): State<AppState>) -> impl IntoResponse {
     // Build a default (no-op) monitor when the real one is not configured so we
     // can still emit task-level metrics.
     let default_monitor;

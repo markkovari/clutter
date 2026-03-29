@@ -109,9 +109,10 @@ pub async fn run_task(
         env_extra.push(format!("CONTROL_PLANE_URL={docker_cp_url}"));
     }
     if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
-        && !key.is_empty() {
-            env_extra.push(format!("ANTHROPIC_API_KEY={key}"));
-        }
+        && !key.is_empty()
+    {
+        env_extra.push(format!("ANTHROPIC_API_KEY={key}"));
+    }
     if let Ok(output) = std::process::Command::new("gh")
         .args(["auth", "token"])
         .output()
@@ -261,7 +262,15 @@ async fn run_backend(
 
     #[cfg(not(feature = "k8s"))]
     if config.backend == "k8s" {
-        let _ = (agent_id, task_id, effective_repo, container_name, env_extra, store, tracker);
+        let _ = (
+            agent_id,
+            task_id,
+            effective_repo,
+            container_name,
+            env_extra,
+            store,
+            tracker,
+        );
         anyhow::bail!("K8s support not compiled — rebuild with `--features k8s`");
     }
 
@@ -297,7 +306,15 @@ async fn run_backend(
 
     #[cfg(not(feature = "docker"))]
     {
-        let _ = (agent_id, task_id, effective_repo, container_name, env_extra, store, tracker);
+        let _ = (
+            agent_id,
+            task_id,
+            effective_repo,
+            container_name,
+            env_extra,
+            store,
+            tracker,
+        );
         anyhow::bail!("Docker support not compiled — rebuild with `--features docker`");
     }
 }
@@ -314,14 +331,21 @@ mod tests {
     #[test]
     fn test_branch_slug_special_chars() {
         // trailing dashes are trimmed by trim_matches('-')
-        assert_eq!(branch_slug("fix: the bug (urgent!)"), "fix--the-bug--urgent");
+        assert_eq!(
+            branch_slug("fix: the bug (urgent!)"),
+            "fix--the-bug--urgent"
+        );
     }
 
     #[test]
     fn test_branch_slug_truncation() {
         let input = "a]".repeat(30); // 60 chars
         let result = branch_slug(&input);
-        assert!(result.len() <= 40, "slug length {} exceeds 40", result.len());
+        assert!(
+            result.len() <= 40,
+            "slug length {} exceeds 40",
+            result.len()
+        );
     }
 
     #[test]

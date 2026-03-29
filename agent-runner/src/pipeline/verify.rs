@@ -72,7 +72,11 @@ pub(crate) async fn step_verify_with_recipe(
         }
     }
 
-    let step_status = if all_passed { StepStatus::Success } else { StepStatus::Failed };
+    let step_status = if all_passed {
+        StepStatus::Success
+    } else {
+        StepStatus::Failed
+    };
     let event_status = if all_passed { "success" } else { "failed" };
     state.add_step("verify", step_status, None, None);
     nats.publish_event("verify", event_status, None).await;

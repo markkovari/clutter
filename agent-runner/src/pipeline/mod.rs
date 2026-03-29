@@ -251,7 +251,11 @@ async fn run_pipeline(
 // ── Shared helpers ───────────────────────────────────────────────────────────
 
 /// Run Claude CLI and return the response text.
-pub(crate) async fn run_claude(cwd: &Path, prompt: &str, nats: &mut NatsPublisher) -> Result<String> {
+pub(crate) async fn run_claude(
+    cwd: &Path,
+    prompt: &str,
+    nats: &mut NatsPublisher,
+) -> Result<String> {
     nats.publish_conversation("user", prompt).await;
 
     let output = tokio::process::Command::new("claude")

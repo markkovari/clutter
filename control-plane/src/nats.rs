@@ -154,4 +154,3 @@ pub async fn publish_task_available(nats_url: &str, task_id: &str) -> Result<()>
         .context("Failed to publish tasks.available")?;
     Ok(())
 }
-
