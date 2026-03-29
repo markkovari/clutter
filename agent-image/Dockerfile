@@ -1,15 +1,13 @@
 # ── Build agent-runner binary ──────────────────────────────────────────────────
 FROM rust:slim AS builder
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /build
 
 # Copy workspace root files
 COPY Cargo.toml Cargo.lock ./
 
 # Copy crate sources + stubs for other workspace members so Cargo resolves
+COPY core/ core/
 COPY agent-runner/ agent-runner/
 COPY agent-mcp/ agent-mcp/
 COPY control-plane/Cargo.toml control-plane/Cargo.toml
