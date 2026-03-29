@@ -23,6 +23,19 @@ use crate::resources::ResourceMonitor;
 use crate::store::EventStore;
 use crate::tasks::Task;
 
+/// Return a 400 JSON error: `{"error": "<msg>"}`.
+fn bad_request(msg: impl Into<String>) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"error": msg.into()})),
+    )
+}
+
+/// Basic check that a string looks like a URL (starts with http:// or https://).
+fn is_valid_url(s: &str) -> bool {
+    (s.starts_with("http://") || s.starts_with("https://")) && s.len() > "https://".len()
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<EventStore>,
@@ -382,20 +395,42 @@ struct CreateProjectBody {
     request_body = CreateProjectBody,
     responses(
         (status = 200, description = "Project created", body = IdResponse),
+        (status = 400, description = "Validation error"),
         (status = 500, description = "Internal server error")
     )
 )]
 async fn create_project(
     State(state): State<AppState>,
     Json(body): Json<CreateProjectBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // -- validation --
+    if body.name.trim().is_empty() {
+        return Err(bad_request("name must not be empty"));
+    }
+    if !is_valid_url(&body.repo_url) {
+        return Err(bad_request("repo_url must be a valid HTTP(S) URL"));
+    }
+    if let Some(ref desc) = body.description {
+        if desc.trim().is_empty() {
+            return Err(bad_request("description must not be empty when provided"));
+        }
+        if desc.len() > 500 {
+            return Err(bad_request("description must be under 500 characters"));
+        }
+    }
+
     let mut project = crate::tasks::Project::new(body.name, body.repo_url);
     project.description = body.description;
     let id = state
         .store
         .create_project(&project)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+        })?;
     Ok(Json(serde_json::json!({"id": id})))
 }
 
@@ -709,13 +744,27 @@ struct CreateTaskBody {
     request_body = CreateTaskBody,
     responses(
         (status = 200, description = "Task created", body = IdResponse),
+        (status = 400, description = "Validation error"),
         (status = 500, description = "Internal server error")
     )
 )]
 async fn create_task(
     State(state): State<AppState>,
     Json(body): Json<CreateTaskBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    // -- validation --
+    if body.description.trim().is_empty() {
+        return Err(bad_request("description must not be empty"));
+    }
+    if body.description.len() > 500 {
+        return Err(bad_request("description must be under 500 characters"));
+    }
+    if let Some(ref url) = body.repo_url {
+        if !is_valid_url(url) {
+            return Err(bad_request("repo_url must be a valid HTTP(S) URL"));
+        }
+    }
+
     let mut task = Task::new(body.description);
     if let Some(url) = body.repo_url {
         task = task.with_repo(url);
@@ -724,7 +773,12 @@ async fn create_task(
         .store
         .create_task(&task)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+        })?;
 
     // Notify waiting agent workers via NATS (best-effort — ignore errors)
     if let Some(ref nurl) = state.nats_url {
