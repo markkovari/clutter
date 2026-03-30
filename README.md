@@ -59,6 +59,32 @@ Each agent runs in its own namespace (K8s) or network namespace (Docker) with:
 
 ## Task Lifecycle
 
+Tasks are the unit of work in Clutter. Each task moves through a deterministic state machine, with automatic retries and timeout recovery built in.
+
+### State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> open : POST /api/tasks
+    open --> claimed : agent claims (atomic tx)
+    claimed --> in_progress : agent starts execution
+    in_progress --> done : success
+    in_progress --> open : failure + retries remaining
+    in_progress --> failed : failure + max attempts reached
+    claimed --> open : timeout (watchdog)
+    in_progress --> open : timeout (watchdog)
+```
+
+| State | Meaning |
+|-------|---------|
+| `open` | Queued, waiting for an agent to claim it |
+| `claimed` | An agent has reserved this task (atomic -- first claim wins) |
+| `in_progress` | Agent is actively executing in its container |
+| `done` | Completed successfully; result, branch, and PR URL recorded |
+| `failed` | All retry attempts exhausted |
+
+### Data Flow
+
 ```mermaid
 flowchart LR
     A[POST /api/tasks] --> B[SurrealDB]
@@ -70,7 +96,152 @@ flowchart LR
     G --> H[Dashboard]
 ```
 
-Tasks follow the state machine: `open → claimed → in_progress → done | failed`. Agents claim tasks atomically via SurrealDB transactions -- first claim wins, others move on.
+### Examples
+
+#### 1. Create a task (API)
+
+```bash
+curl -X POST http://localhost:3001/api/tasks \
+  -H "Content-Type: application/json" \
+  -d '{
+    "description": "Add input validation to the signup form",
+    "repo_url": "https://github.com/acme/webapp",
+    "max_attempts": 3
+  }'
+```
+
+Response:
+
+```json
+{
+  "id": "tasks:a1b2c3d4",
+  "description": "Add input validation to the signup form",
+  "status": "open",
+  "attempts": 0,
+  "max_attempts": 3,
+  "created_at": "2026-03-30T10:00:00Z"
+}
+```
+
+#### 2. Create a task (CLI)
+
+```bash
+cargo run -- tasks add "Add input validation to the signup form"
+```
+
+#### 3. Start a swarm to process tasks
+
+```bash
+cargo run -- swarm \
+  --repo https://github.com/acme/webapp \
+  --agents 3 \
+  --task-timeout-mins 60 \
+  --nats-url nats://localhost:4222
+```
+
+The swarm spawns up to 3 agents. Each agent loops:
+
+1. **Claim** -- atomically claims the oldest `open` task via a SurrealDB `UPDATE ... WHERE status = 'open'` guard. First writer wins; others retry.
+2. **Provision** -- creates an isolated namespace (K8s) or container (Docker) with a fresh repo clone.
+3. **Execute** -- runs the AI agent pipeline. Heartbeats (`POST /api/tasks/{id}/heartbeat`) keep the task alive.
+4. **Complete or retry** -- on success the task moves to `done` with its branch name and PR URL. On failure, if `attempts < max_attempts`, it's requeued to `open` for another agent to pick up.
+
+#### 4. Monitor via the dashboard API
+
+List all tasks:
+
+```bash
+curl http://localhost:3001/api/tasks
+```
+
+Filter by status:
+
+```bash
+curl http://localhost:3001/api/tasks?status=in_progress
+```
+
+Get a single task:
+
+```bash
+curl http://localhost:3001/api/tasks/a1b2c3d4
+```
+
+#### 5. Successful completion
+
+When an agent finishes, the task is patched with results:
+
+```bash
+curl -X PATCH http://localhost:3001/api/tasks/a1b2c3d4 \
+  -H "Content-Type: application/json" \
+  -d '{
+    "status": "done",
+    "result": "Added Zod validation to all form fields",
+    "branch_name": "agent-1/add-input-validation",
+    "pr_url": "https://github.com/acme/webapp/pull/42"
+  }'
+```
+
+The control plane also stores a knowledge entry (`task_summary` tagged `success`) so future agents can learn from prior work.
+
+#### 6. Failure and automatic retry
+
+If an agent fails on attempt 1 of 3:
+
+```
+in_progress → open   (attempts: 1, requeued for next agent)
+```
+
+A NATS `tasks.available` event notifies idle workers. Another agent claims the task and tries again. After 3 failures:
+
+```
+in_progress → failed  (reason recorded, knowledge entry tagged "failure")
+```
+
+#### 7. Manual requeue
+
+Force a failed or stuck task back to `open`:
+
+```bash
+curl -X POST http://localhost:3001/api/tasks/a1b2c3d4/requeue
+```
+
+#### 8. Timeout recovery
+
+A background watchdog (configurable via `--task-timeout-mins`, default 60) scans for tasks stuck in `claimed` or `in_progress` longer than the threshold. Stale tasks are automatically requeued to `open` and workers are notified via NATS.
+
+### Task Fields
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `id` | string | auto (UUID) | Unique identifier |
+| `description` | string | required | What the agent should do (max 500 chars) |
+| `repo_url` | string? | null | Override repo URL (falls back to project default) |
+| `project_id` | string? | null | Associated project |
+| `status` | enum | `open` | `open` / `claimed` / `in_progress` / `done` / `failed` |
+| `claimed_by` | string? | null | Agent ID that claimed the task |
+| `result` | string? | null | Completion message or failure reason |
+| `branch_name` | string? | null | Git branch the agent created |
+| `pr_url` | string? | null | Pull request URL |
+| `attempts` | int | 0 | Number of execution attempts so far |
+| `max_attempts` | int | 3 | Maximum retries before permanent failure |
+| `max_turns` | int | 0 | AI conversation turn limit (0 = global default of 30) |
+| `duration_secs` | int | 0 | Wall-clock execution time |
+| `created_at` | datetime | now | Creation timestamp |
+| `updated_at` | datetime | now | Last modification (also used for timeout detection) |
+
+### API Reference
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/api/tasks` | List all tasks (optional `?status=` filter) |
+| `POST` | `/api/tasks` | Create a new task |
+| `GET` | `/api/tasks/{id}` | Get a single task |
+| `PATCH` | `/api/tasks/{id}` | Mark done + set result/branch/PR |
+| `PUT` | `/api/tasks/{id}` | Update description or repo_url |
+| `DELETE` | `/api/tasks/{id}` | Delete a task |
+| `POST` | `/api/tasks/{id}/requeue` | Reset task to `open` |
+| `POST` | `/api/tasks/{id}/heartbeat` | Extend timeout (returns 204) |
+| `GET` | `/api/tasks/{id}/events` | List pipeline events for a task |
 
 ## Getting Started
 
