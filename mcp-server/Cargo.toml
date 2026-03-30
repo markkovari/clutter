@@ -8,7 +8,7 @@ name = "clutter-mcp"
 path = "src/main.rs"
 
 [dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "io-std"] }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
