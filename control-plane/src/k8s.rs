@@ -67,7 +67,8 @@ fn read_dir_files(path: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
 
 /// Extract Claude OAuth credentials from macOS Keychain.
 fn extract_claude_credentials() -> Option<Vec<u8>> {
-    let output = std::process::Command::new("security")
+    // Try macOS Keychain first
+    if let Ok(output) = std::process::Command::new("security")
         .args([
             "find-generic-password",
             "-s",
@@ -75,11 +76,22 @@ fn extract_claude_credentials() -> Option<Vec<u8>> {
             "-w",
         ])
         .output()
-        .ok()?;
-    if output.status.success() {
-        let creds = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !creds.is_empty() {
-            return Some(creds.into_bytes());
+    {
+        if output.status.success() {
+            let creds = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !creds.is_empty() {
+                return Some(creds.into_bytes());
+            }
+        }
+    }
+    // Fall back to credentials file (Keychain may not be available under nohup)
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| "/root".to_string());
+    let creds_path = std::path::PathBuf::from(home).join(".claude/.credentials.json");
+    if let Ok(data) = std::fs::read(&creds_path) {
+        if data.len() > 1 {
+            return Some(data);
         }
     }
     None
@@ -569,13 +581,15 @@ impl AgentJob {
             "name": "setup-creds",
             "image": "busybox:latest",
             "command": ["sh", "-c", concat!(
-                "cp -a /secrets/ssh/* /home/agent/.ssh/ 2>/dev/null; ",
+                "for f in /secrets/ssh/* /secrets/ssh/.*; do [ -f \"$f\" ] && cat \"$f\" > \"/home/agent/.ssh/$(basename $f)\"; done; ",
+                "chmod 700 /home/agent/.ssh; ",
                 "chmod 600 /home/agent/.ssh/* 2>/dev/null; ",
-                "cp -a /secrets/claude/* /home/agent/.claude/ 2>/dev/null; ",
-                // Move claude.json and kube-config to their expected paths
+                "[ -f /home/agent/.ssh/config ] && chmod 644 /home/agent/.ssh/config; ",
+                "for f in /secrets/claude/* /secrets/claude/.*; do [ -f \"$f\" ] && cat \"$f\" > \"/home/agent/.claude/$(basename $f)\"; done; ",
                 "[ -f /home/agent/.claude/claude.json ] && mv /home/agent/.claude/claude.json /home/agent/.claude.json; ",
                 "mkdir -p /home/agent/.kube; ",
                 "[ -f /home/agent/.claude/kube-config ] && mv /home/agent/.claude/kube-config /home/agent/.kube/config; ",
+                "chown -R 1001:1001 /home/agent/.ssh /home/agent/.claude /home/agent/.kube 2>/dev/null;",
                 "true"
             )],
             "volumeMounts": [
@@ -606,7 +620,7 @@ impl AgentJob {
                 }
             },
             "spec": {
-                "backoffLimit": 0,
+                "backoffLimit": 1,
                 "ttlSecondsAfterFinished": 3600,
                 "template": {
                     "metadata": {
@@ -621,7 +635,7 @@ impl AgentJob {
                         "containers": [{
                             "name": "agent",
                             "image": image,
-                            "imagePullPolicy": "IfNotPresent",
+                            "imagePullPolicy": "Never",
                             "env": env_vars,
                             "volumeMounts": volume_mounts
                         }],
