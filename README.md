@@ -1,5 +1,7 @@
 # Clutter
 
+> Why did the monorepo break up with the single-threaded agent? Because it needed someone who could handle *all* its issues in parallel.
+
 Multi-agent orchestration system that parallelizes code changes across monorepos using AI agents. Each agent runs in an isolated container with its own workspace, executes a defined pipeline of build/test steps, and reports results back through an event-driven architecture.
 
 ## Architecture
