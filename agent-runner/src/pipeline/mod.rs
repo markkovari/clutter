@@ -209,16 +209,27 @@ async fn run_pipeline(
         verify::step_verify_with_recipe(state, state_file, repo_dir, nats, &build_recipe).await;
     }
 
-    // ── 8. Commit + push ─────────────────────────────────────────────────
-    commit::step_git_commit_push(config, state, state_file, repo_dir, nats, iteration).await;
+    // ── 8. Commit + push + PR (skip for report-only tasks) ────────────
+    let report_only = config
+        .task_description
+        .to_lowercase()
+        .contains("[report-only]");
+    let pr_url = if report_only {
+        state.log("Report-only task — skipping commit/push/PR");
+        state.add_step("git.commit", StepStatus::Skipped, None, None);
+        state.add_step("gh.pr", StepStatus::Skipped, None, None);
+        String::new()
+    } else {
+        commit::step_git_commit_push(config, state, state_file, repo_dir, nats, iteration).await;
+        let url =
+            pr::step_create_pr(config, state, state_file, repo_dir, nats, iteration).await;
 
-    // ── 8. Create PR ─────────────────────────────────────────────────────
-    let pr_url = pr::step_create_pr(config, state, state_file, repo_dir, nats, iteration).await;
-
-    // ── 9. Wait for CI + fix if red ────────────────────────────────────
-    if !pr_url.is_empty() && which("gh") {
-        ci::step_ci_fix_loop(config, state, state_file, repo_dir, nats, &pr_url).await;
-    }
+        // ── 9. Wait for CI + fix if red ────────────────────────────────
+        if !url.is_empty() && which("gh") {
+            ci::step_ci_fix_loop(config, state, state_file, repo_dir, nats, &url).await;
+        }
+        url
+    };
 
     // ── 10. Report to control plane ──────────────────────────────────────
     report::step_report(config, &summary, &pr_url).await;

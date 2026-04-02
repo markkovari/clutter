@@ -573,7 +573,8 @@ impl AgentJob {
             { "name": "ssh-secret",    "secret": { "secretName": ssh_secret,    "defaultMode": 384 } },
             { "name": "claude-secret", "secret": { "secretName": claude_secret, "defaultMode": 420 } },
             { "name": "ssh-dir",    "emptyDir": {} },
-            { "name": "claude-dir", "emptyDir": {} }
+            { "name": "claude-dir", "emptyDir": {} },
+            { "name": "kube-dir",   "emptyDir": {} }
         ]);
 
         // ── Init container: copy Secrets → writable emptyDirs ────────────
@@ -596,14 +597,16 @@ impl AgentJob {
                 { "name": "ssh-secret",    "mountPath": "/secrets/ssh",    "readOnly": true },
                 { "name": "claude-secret", "mountPath": "/secrets/claude", "readOnly": true },
                 { "name": "ssh-dir",       "mountPath": "/home/agent/.ssh" },
-                { "name": "claude-dir",    "mountPath": "/home/agent/.claude" }
+                { "name": "claude-dir",    "mountPath": "/home/agent/.claude" },
+                { "name": "kube-dir",      "mountPath": "/home/agent/.kube" }
             ]
         }]);
 
         // ── Main container mounts the writable emptyDirs ─────────────────
         let volume_mounts = serde_json::json!([
             { "name": "ssh-dir",    "mountPath": "/home/agent/.ssh" },
-            { "name": "claude-dir", "mountPath": "/home/agent/.claude" }
+            { "name": "claude-dir", "mountPath": "/home/agent/.claude" },
+            { "name": "kube-dir",   "mountPath": "/home/agent/.kube" }
         ]);
 
         // Build the Job manifest
@@ -630,6 +633,7 @@ impl AgentJob {
                         }
                     },
                     "spec": {
+                        "serviceAccountName": "clutter-agent",
                         "restartPolicy": "Never",
                         "initContainers": init_containers,
                         "containers": [{
