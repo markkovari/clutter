@@ -38,8 +38,10 @@ pub struct MetricsSnapshot {
 /// Which backend to collect per-agent metrics from.
 pub enum MetricsBackend {
     /// Collect from Docker container stats.
+    #[cfg(feature = "docker")]
     Docker(bollard::Docker),
     /// Collect from Kubernetes metrics API (node + pod metrics).
+    #[cfg(feature = "k8s")]
     Kubernetes(kube::Client),
     /// No per-agent metrics — system metrics only.
     None,
@@ -102,6 +104,7 @@ impl ResourceMonitor {
     }
 
     /// Replace system metrics with K8s node-level metrics.
+    #[cfg(feature = "k8s")]
     async fn refresh_k8s_system(&self, client: &kube::Client) {
         let request = match http::Request::get("/apis/metrics.k8s.io/v1beta1/nodes").body(vec![]) {
             Ok(r) => r,
@@ -125,6 +128,7 @@ impl ResourceMonitor {
         }
     }
 
+    #[cfg(feature = "k8s")]
     async fn apply_k8s_node_metrics(&self, metrics: &K8sNodeMetricsList) {
         let mut state = self.inner.write().await;
 
@@ -163,6 +167,7 @@ impl ResourceMonitor {
     }
 
     /// Collect per-agent metrics from K8s pod metrics.
+    #[cfg(feature = "k8s")]
     async fn collect_k8s_agent_stats(&self, client: &kube::Client) {
         // Query pod metrics across all namespaces with agent label
         let url =
@@ -241,24 +246,10 @@ impl ResourceMonitor {
     }
 
     /// Remove agent metrics when it's done.
-    #[allow(dead_code)]
+    #[allow(dead_code)] // used via lib.rs in integration tests
     pub async fn remove_agent(&self, agent_id: &str) {
         let mut state = self.inner.write().await;
         state.latest_agents.remove(agent_id);
-    }
-
-    /// Get current system CPU percentage.
-    #[allow(dead_code)]
-    pub async fn cpu_pct(&self) -> Option<f32> {
-        let state = self.inner.read().await;
-        state.latest_system.as_ref().map(|m| m.cpu_usage_pct)
-    }
-
-    /// Get current system memory percentage.
-    #[allow(dead_code)]
-    pub async fn memory_pct(&self) -> Option<f32> {
-        let state = self.inner.read().await;
-        state.latest_system.as_ref().map(|m| m.memory_usage_pct)
     }
 
     /// Get a full metrics snapshot for the API.
@@ -324,10 +315,12 @@ impl ResourceMonitor {
                 tick.tick().await;
 
                 match &backend {
+                    #[cfg(feature = "docker")]
                     MetricsBackend::Docker(docker) => {
                         monitor.refresh_system().await;
                         collect_docker_stats(docker, &monitor).await;
                     }
+                    #[cfg(feature = "k8s")]
                     MetricsBackend::Kubernetes(client) => {
                         monitor.refresh_k8s_system(client).await;
                         monitor.collect_k8s_agent_stats(client).await;
@@ -363,37 +356,44 @@ impl ResourceMonitor {
 
 // ── K8s metrics API types ────────────────────────────────────────────────────
 
+#[cfg(feature = "k8s")]
 #[derive(Debug, Deserialize)]
 struct K8sNodeMetricsList {
     items: Vec<K8sNodeMetrics>,
 }
 
+#[cfg(feature = "k8s")]
 #[derive(Debug, Deserialize)]
 struct K8sNodeMetrics {
     usage: K8sResourceUsage,
 }
 
+#[cfg(feature = "k8s")]
 #[derive(Debug, Deserialize)]
 struct K8sPodMetricsList {
     items: Vec<K8sPodMetrics>,
 }
 
+#[cfg(feature = "k8s")]
 #[derive(Debug, Deserialize)]
 struct K8sPodMetrics {
     metadata: Option<K8sObjectMeta>,
     containers: Vec<K8sContainerMetrics>,
 }
 
+#[cfg(feature = "k8s")]
 #[derive(Debug, Deserialize)]
 struct K8sObjectMeta {
     name: Option<String>,
 }
 
+#[cfg(feature = "k8s")]
 #[derive(Debug, Deserialize)]
 struct K8sContainerMetrics {
     usage: K8sResourceUsage,
 }
 
+#[cfg(feature = "k8s")]
 #[derive(Debug, Deserialize)]
 struct K8sResourceUsage {
     cpu: String,
@@ -401,6 +401,7 @@ struct K8sResourceUsage {
 }
 
 /// Parse K8s CPU quantity (e.g., "250m", "1", "100n") → nanocores.
+#[cfg(feature = "k8s")]
 fn parse_k8s_cpu(s: &str) -> u64 {
     if let Some(millis) = s.strip_suffix('m') {
         millis.parse::<u64>().unwrap_or(0) * 1_000_000
@@ -415,6 +416,7 @@ fn parse_k8s_cpu(s: &str) -> u64 {
 }
 
 /// Parse K8s memory quantity (e.g., "512Mi", "1Gi", "1024Ki") → bytes.
+#[cfg(feature = "k8s")]
 fn parse_k8s_memory(s: &str) -> u64 {
     if let Some(gi) = s.strip_suffix("Gi") {
         gi.parse::<u64>().unwrap_or(0) * 1024 * 1024 * 1024
@@ -451,6 +453,7 @@ fn fib_backoff(n: u32) -> u64 {
 }
 
 /// Query Docker for container stats of clutter-agent-* containers.
+#[cfg(feature = "docker")]
 async fn collect_docker_stats(docker: &bollard::Docker, monitor: &ResourceMonitor) {
     use bollard::container::ListContainersOptions;
     use futures_util::StreamExt;
@@ -498,6 +501,7 @@ async fn collect_docker_stats(docker: &bollard::Docker, monitor: &ResourceMonito
 }
 
 /// Calculate CPU % from Docker stats (delta-based).
+#[cfg(feature = "docker")]
 fn calculate_cpu_pct(stats: &bollard::container::Stats) -> f32 {
     let cpu_delta = stats.cpu_stats.cpu_usage.total_usage as f64
         - stats.precpu_stats.cpu_usage.total_usage as f64;
@@ -535,6 +539,7 @@ mod tests {
         assert_eq!(fib_backoff(7), 21);
     }
 
+    #[cfg(feature = "k8s")]
     #[test]
     fn test_parse_k8s_cpu() {
         assert_eq!(parse_k8s_cpu("250m"), 250_000_000);
@@ -543,6 +548,7 @@ mod tests {
         assert_eq!(parse_k8s_cpu("500u"), 500_000);
     }
 
+    #[cfg(feature = "k8s")]
     #[test]
     fn test_parse_k8s_memory() {
         assert_eq!(parse_k8s_memory("512Mi"), 512 * 1024 * 1024);

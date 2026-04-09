@@ -1,4 +1,4 @@
-import type { Task, Project, PipelineEvent, KnowledgeChunk, ClusterInfo, ProjectStats, TaskTemplate } from "@clutter/types";
+import type { Task, Project, PipelineEvent, KnowledgeChunk, ClusterInfo, ProjectStats, TaskTemplate, Alert, StatsResponse, CostsResponse } from "@clutter/types";
 
 const BASE = "";
 
@@ -85,5 +85,14 @@ export const api = {
   },
   cluster: {
     info: () => json<ClusterInfo>("/api/cluster"),
+  },
+  alerts: {
+    list: () => json<Alert[]>("/api/alerts"),
+  },
+  stats: {
+    get: () => json<StatsResponse>("/api/stats"),
+  },
+  costs: {
+    get: () => json<CostsResponse>("/api/costs"),
   },
 };

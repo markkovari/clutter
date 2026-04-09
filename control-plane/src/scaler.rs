@@ -18,7 +18,6 @@ use crate::store::EventStore;
 
 /// Configuration for the auto-scaler.
 #[derive(Clone)]
-#[allow(dead_code)]
 pub struct ScalerConfig {
     pub min_agents: usize,
     pub max_agents: usize,
@@ -27,7 +26,6 @@ pub struct ScalerConfig {
     pub default_repo: String,
     pub volumes: Vec<String>,
     pub nats_url: String,
-    pub base_branch: String,
     pub control_plane_url: String,
     pub max_cpu_pct: u64,
     pub poll_interval: Duration,
@@ -226,8 +224,6 @@ async fn scalable_agent_worker(
     broadcaster: Broadcaster,
     resource_monitor: ResourceMonitor,
 ) {
-    use crate::docker::AgentContainer;
-
     loop {
         // Check shutdown signal
         if *shutdown_rx.borrow() {
@@ -267,223 +263,197 @@ async fn scalable_agent_worker(
             }
         };
 
-        let task_id = task.id.clone().unwrap_or_default();
-        let effective_repo = task
-            .repo_url
-            .as_deref()
-            .filter(|u| !u.is_empty())
-            .unwrap_or(&config.default_repo);
-
-        if effective_repo.is_empty() {
-            warn!(agent = %agent_id, task = %task_id, "No repo URL — skipping");
-            let _ = store.fail_task(&task_id, "No repo URL configured").await;
-            continue;
-        }
-
-        let branch = format!(
-            "{}/{}",
-            agent_id,
-            task.description
-                .to_lowercase()
-                .chars()
-                .map(|c| if c.is_alphanumeric() { c } else { '-' })
-                .take(40)
-                .collect::<String>()
-                .trim_matches('-')
-        );
-
-        let container_name = format!(
-            "clutter-{}-{}",
-            agent_id,
-            task_id.chars().take(8).collect::<String>()
-        );
-
-        info!(agent = %agent_id, task = %task_id, desc = %task.description, "Claimed task");
-        let task_start = std::time::Instant::now();
-
-        // Broadcast agent status so the dashboard shows it
-        let _ = broadcaster.send(crate::broadcast::WsEvent::AgentStatus {
-            agent_id: agent_id.to_string(),
-            status: "running".to_string(),
-            iteration: 0,
-            current_step: Some(task.description.chars().take(60).collect()),
-        });
-
-        // Build environment
-        let docker_nats = config
-            .nats_url
-            .replace("localhost", "host.docker.internal")
-            .replace("127.0.0.1", "host.docker.internal");
-        let docker_cp_url = config
-            .control_plane_url
-            .replace("localhost", "host.docker.internal")
-            .replace("127.0.0.1", "host.docker.internal");
-
-        let mut env_extra = vec![
-            format!("AGENT_ID={agent_id}"),
-            format!("TASK_ID={task_id}"),
-            format!("TASK_DESCRIPTION={}", task.description),
-            format!("REPO_URL={effective_repo}"),
-            format!("NATS_URL={docker_nats}"),
-            format!("GIT_BRANCH={branch}"),
-        ];
-        if !config.control_plane_url.is_empty() {
-            env_extra.push(format!("CONTROL_PLANE_URL={docker_cp_url}"));
-        }
-        // Pass per-task max_turns (0 = agent-runner uses its default of 30)
-        if task.max_turns > 0 {
-            env_extra.push(format!("MAX_TURNS={}", task.max_turns));
-        }
-        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY")
-            && !key.is_empty()
-        {
-            env_extra.push(format!("ANTHROPIC_API_KEY={key}"));
-        }
-        if let Ok(output) = std::process::Command::new("gh")
-            .args(["auth", "token"])
-            .output()
-        {
-            let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !token.is_empty() && output.status.success() {
-                env_extra.push(format!("GH_TOKEN={token}"));
-            }
-        }
-
-        // Register agent as active
-        tracker.lock().await.update(agent_id, vec![]);
-
-        // Run the container
-        let poll_result = if config.backend == "k8s" {
-            use crate::k8s::AgentJob;
-            let job_name = container_name.replace('_', "-").to_lowercase();
-            let job_name = if job_name.len() > 63 {
-                job_name[..63].to_string()
-            } else {
-                job_name
-            };
-            match AgentJob::start(&config.image, effective_repo, &job_name, &env_extra).await {
-                Ok(job) => {
-                    let result = match job.wait_for_exit().await {
-                        Ok(0) => Ok(()),
-                        Ok(code) => Err(anyhow::anyhow!("K8s Job exited with code {code}")),
-                        Err(e) => Err(e),
-                    };
-                    let _ = job.cleanup().await;
-                    result
-                }
-                Err(e) => {
-                    let _ = store.fail_task(&task_id, &e.to_string()).await;
-                    tracker.lock().await.remove(agent_id);
-                    continue;
-                }
-            }
-        } else {
-            // Docker backend
-            match AgentContainer::start(
-                &config.image,
-                effective_repo,
-                &container_name,
-                &config.volumes,
-                &env_extra,
-            )
-            .await
-            {
-                Ok(container) => {
-                    // Turns are the fuel — enforced by agent-runner's --max-turns
-                    let code = container.wait_for_exit().await.unwrap_or(1);
-                    let result = if code == 0 {
-                        Ok(())
-                    } else {
-                        Err(anyhow::anyhow!("Container exited with code {code}"))
-                    };
-                    let _ = container.cleanup().await;
-                    result
-                }
-                Err(e) => {
-                    let _ = store.fail_task(&task_id, &e.to_string()).await;
-                    tracker.lock().await.remove(agent_id);
-                    continue;
-                }
-            }
+        // Delegate task execution to shared worker logic
+        let worker_config = crate::worker::AgentWorkerConfig {
+            image: config.image.clone(),
+            default_repo: config.default_repo.clone(),
+            volumes: config.volumes.clone(),
+            nats_url: config.nats_url.clone(),
+            backend: config.backend.clone(),
+            control_plane_url: config.control_plane_url.clone(),
         };
 
-        tracker.lock().await.remove(agent_id);
+        let _ = crate::worker::run_task(
+            agent_id,
+            &task,
+            &worker_config,
+            &store,
+            &tracker,
+            &broadcaster,
+        )
+        .await;
+    }
+}
 
-        // Broadcast idle status
-        let _ = broadcaster.send(crate::broadcast::WsEvent::AgentStatus {
-            agent_id: agent_id.to_string(),
-            status: "idle".to_string(),
-            iteration: 0,
-            current_step: None,
-        });
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
 
-        match poll_result {
-            Ok(()) => {
-                let duration = task_start.elapsed().as_secs() as u32;
-                info!(agent = %agent_id, task = %task_id, duration_secs = duration, "Task completed");
-                let _ = store.set_task_duration(&task_id, duration).await;
-                let knowledge_content = format!(
-                    "Task '{}' completed by {}. Branch: {}",
-                    task.description, agent_id, branch
+    use crate::broadcast::new_broadcaster;
+    use crate::resources::ResourceMonitor;
+    use crate::store::EventStore;
+
+    fn test_config() -> ScalerConfig {
+        ScalerConfig {
+            min_agents: 1,
+            max_agents: 10,
+            image: "test:latest".into(),
+            backend: "docker".into(),
+            default_repo: "https://github.com/test/repo".into(),
+            volumes: vec![],
+            nats_url: "nats://localhost:4222".into(),
+            control_plane_url: "http://localhost:7700".into(),
+            max_cpu_pct: 80,
+            poll_interval: Duration::from_secs(5),
+            instance_id: "test-inst".into(),
+        }
+    }
+
+    async fn make_pool() -> (Arc<AgentPool>, tempfile::TempDir) {
+        let (store, dir) = EventStore::connect_temp().await.unwrap();
+        let broadcaster = new_broadcaster();
+        let monitor = ResourceMonitor::new();
+        let pool = AgentPool::new(test_config(), Arc::new(store), broadcaster, monitor);
+        (pool, dir)
+    }
+
+    #[tokio::test]
+    async fn test_spawn_agent_unique_ids() {
+        let (pool, _dir) = make_pool().await;
+
+        let id1 = pool.spawn_agent().await;
+        let id2 = pool.spawn_agent().await;
+        let id3 = pool.spawn_agent().await;
+
+        // All IDs must be unique
+        assert_ne!(id1, id2);
+        assert_ne!(id2, id3);
+        assert_ne!(id1, id3);
+
+        // All follow the naming pattern
+        assert_eq!(id1, "test-inst-agent-1");
+        assert_eq!(id2, "test-inst-agent-2");
+        assert_eq!(id3, "test-inst-agent-3");
+    }
+
+    #[tokio::test]
+    async fn test_active_count_excludes_finished() {
+        let (pool, _dir) = make_pool().await;
+
+        // Spawn an agent whose worker will exit quickly because claim_task
+        // will fail (no real NATS/store). Insert a "fake" finished slot instead.
+        {
+            let mut agents = pool.agents.lock().await;
+            let (tx, _rx) = watch::channel(false);
+            // Spawn a task that finishes immediately
+            let handle = tokio::spawn(async {});
+            agents.insert(
+                "finished-agent".into(),
+                AgentSlot {
+                    shutdown_tx: tx,
+                    handle,
+                },
+            );
+        }
+
+        // Give the spawned task a moment to complete
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Spawn a real (long-running) agent
+        let _live_id = pool.spawn_agent().await;
+
+        let count = pool.active_count().await;
+        // The finished agent should not be counted; only the live one should
+        assert_eq!(count, 1, "active_count should exclude finished agents");
+    }
+
+    #[tokio::test]
+    async fn test_cleanup_finished_removes_done() {
+        let (pool, _dir) = make_pool().await;
+
+        // Insert two agents that finish immediately
+        {
+            let mut agents = pool.agents.lock().await;
+            for name in ["done-1", "done-2"] {
+                let (tx, _rx) = watch::channel(false);
+                let handle = tokio::spawn(async {});
+                agents.insert(
+                    name.into(),
+                    AgentSlot {
+                        shutdown_tx: tx,
+                        handle,
+                    },
                 );
-                let mut ki = crate::store::KnowledgeInput::new(&knowledge_content, &task_id)
-                    .tags(&["task", "success"])
-                    .agent(agent_id)
-                    .role("system")
-                    .task(&task_id)
-                    .kind("task_summary");
-                if let Some(ref pid) = task.project_id {
-                    ki = ki.project(pid);
-                }
-                let _ = store.store_knowledge(&ki).await;
-                let _ = store
-                    .complete_task(&task_id, Some("Pipeline completed"), Some(&branch), None)
-                    .await;
-                let _ = broadcaster.send(crate::broadcast::WsEvent::TaskUpdate {
-                    task_id: task_id.clone(),
-                    status: "done".to_string(),
-                    pr_url: None,
-                    branch_name: Some(branch),
-                });
-            }
-            Err(e) => {
-                warn!(agent = %agent_id, task = %task_id, "Task failed: {e}");
-                let knowledge_content =
-                    format!("Task '{}' FAILED on {}: {e}", task.description, agent_id);
-                let _ = store
-                    .store_knowledge(&{
-                        let mut ki =
-                            crate::store::KnowledgeInput::new(&knowledge_content, &task_id)
-                                .tags(&["task", "failure"])
-                                .agent(agent_id)
-                                .role("system")
-                                .task(&task_id)
-                                .kind("task_summary");
-                        if let Some(ref pid) = task.project_id {
-                            ki = ki.project(pid);
-                        }
-                        ki
-                    })
-                    .await;
-
-                if task.attempts < task.max_attempts {
-                    let _ = store.requeue_task(&task_id).await;
-                    let _ = broadcaster.send(crate::broadcast::WsEvent::TaskUpdate {
-                        task_id: task_id.clone(),
-                        status: "open".to_string(),
-                        pr_url: None,
-                        branch_name: Some(branch),
-                    });
-                } else {
-                    let _ = store.fail_task(&task_id, &e.to_string()).await;
-                    let _ = broadcaster.send(crate::broadcast::WsEvent::TaskUpdate {
-                        task_id: task_id.clone(),
-                        status: "failed".to_string(),
-                        pr_url: None,
-                        branch_name: Some(branch),
-                    });
-                }
             }
         }
+
+        // Let the tasks complete
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        pool.cleanup_finished().await;
+
+        let agents = pool.agents.lock().await;
+        assert!(
+            agents.is_empty(),
+            "cleanup_finished should remove all done agents, but {} remain",
+            agents.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_drain_one_signals_shutdown() {
+        let (pool, _dir) = make_pool().await;
+
+        // Insert two long-running agents manually so we control the shutdown_rx
+        let (tx1, rx1) = watch::channel(false);
+        let (tx2, rx2) = watch::channel(false);
+
+        let rx1_clone = rx1.clone();
+        let rx2_clone = rx2.clone();
+
+        {
+            let mut agents = pool.agents.lock().await;
+            // Use names that sort so we know which is "highest"
+            agents.insert(
+                "test-inst-agent-1".into(),
+                AgentSlot {
+                    shutdown_tx: tx1,
+                    handle: tokio::spawn(async move {
+                        let mut rx = rx1_clone;
+                        rx.changed().await.ok();
+                    }),
+                },
+            );
+            agents.insert(
+                "test-inst-agent-2".into(),
+                AgentSlot {
+                    shutdown_tx: tx2,
+                    handle: tokio::spawn(async move {
+                        let mut rx = rx2_clone;
+                        rx.changed().await.ok();
+                    }),
+                },
+            );
+        }
+
+        let drained = pool.drain_one().await;
+        assert!(drained.is_some(), "drain_one should return an agent id");
+
+        let drained_id = drained.unwrap();
+        // The highest-numbered agent should be drained
+        assert_eq!(drained_id, "test-inst-agent-2");
+
+        // The shutdown signal should have been sent to agent-2
+        assert!(
+            *rx2.borrow(),
+            "shutdown signal should be true for the drained agent"
+        );
+        // agent-1 should NOT have been signaled
+        assert!(
+            !*rx1.borrow(),
+            "agent-1 should not have received a shutdown signal"
+        );
     }
 }

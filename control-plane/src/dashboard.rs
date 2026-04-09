@@ -18,6 +18,7 @@ use tower_http::{cors::CorsLayer, services::ServeDir};
 use tracing::info;
 use utoipa::OpenApi;
 
+use crate::alerting::AlertEngine;
 use crate::broadcast::{Broadcaster, WsEvent};
 use crate::resources::ResourceMonitor;
 use crate::store::EventStore;
@@ -47,6 +48,8 @@ pub struct AppState {
     pub backend: String,
     /// Instant when the server started (for uptime calculation).
     pub started_at: Instant,
+    /// Alert engine for recent fired alerts.
+    pub alert_engine: Option<AlertEngine>,
 }
 
 // ── OpenAPI specification ────────────────────────────────────────────────────
@@ -60,7 +63,7 @@ pub struct AppState {
     ),
     paths(
         list_tasks, create_task, get_task, update_task, patch_task, delete_task,
-        requeue_task, heartbeat_task, list_task_events,
+        requeue_task, heartbeat_task, list_task_events, list_task_logs,
         list_events, list_failures,
         list_projects, create_project, get_project, update_project, delete_project,
         list_project_tasks, create_project_task, project_stats,
@@ -74,7 +77,8 @@ pub struct AppState {
         crate::tasks::Task, crate::tasks::TaskStatus, crate::tasks::Project,
         crate::events::PipelineEvent, crate::events::EventStatus,
         crate::store::KnowledgeChunk, crate::store::ProjectStats,
-        crate::store::TaskTemplate, crate::store::Stats,
+        crate::store::LogEntry,
+        crate::store::TaskTemplate, crate::store::Stats, crate::store::FailureStage,
         crate::cluster::ClusterInfo, crate::cluster::NodeInfo,
         crate::cluster::ClusterTotals, crate::cluster::AgentJobInfo,
         crate::resources::MetricsSnapshot, crate::resources::SystemMetrics,
@@ -96,12 +100,13 @@ pub struct AppState {
 )]
 pub struct ApiDoc;
 
-#[allow(dead_code)]
 /// Build the Axum router — exposed for integration tests.
+#[allow(dead_code)] // used via lib.rs in integration tests
 pub fn build_router(store: Arc<EventStore>, broadcaster: Broadcaster) -> Router {
     build_router_with_nats(store, broadcaster, None, None)
 }
 
+#[allow(dead_code)] // used via lib.rs in integration tests
 pub fn build_router_with_nats(
     store: Arc<EventStore>,
     broadcaster: Broadcaster,
@@ -114,6 +119,7 @@ pub fn build_router_with_nats(
         nats_url,
         resource_monitor,
         "docker".into(),
+        None,
     )
 }
 
@@ -123,6 +129,7 @@ pub fn build_router_full(
     nats_url: Option<String>,
     resource_monitor: Option<ResourceMonitor>,
     backend: String,
+    alert_engine: Option<AlertEngine>,
 ) -> Router {
     let state = AppState {
         store,
@@ -131,6 +138,7 @@ pub fn build_router_full(
         resource_monitor,
         backend,
         started_at: Instant::now(),
+        alert_engine,
     };
 
     // Serve static files from ./static if the directory exists, falling back
@@ -159,6 +167,7 @@ pub fn build_router_full(
         .route("/api/tasks/:id/requeue", post(requeue_task))
         .route("/api/tasks/:id/heartbeat", post(heartbeat_task))
         .route("/api/tasks/:id/events", get(list_task_events))
+        .route("/api/tasks/:id/logs", get(list_task_logs))
         .route("/api/events", get(list_events))
         .route("/api/events/failures", get(list_failures))
         .route("/api/knowledge", get(list_knowledge).post(create_knowledge))
@@ -183,7 +192,10 @@ pub fn build_router_full(
         .route("/api/templates/:id", delete(delete_template))
         .route("/api/conversation", post(ingest_conversation))
         .route("/api/agents/:id/kill", post(kill_agent))
+        .route("/api/alerts", get(list_alerts))
+        .route("/api/costs", get(cost_summary))
         .route("/api/metrics", get(metrics))
+        .route("/metrics", get(prometheus_metrics))
         .route("/api/stats", get(stats))
         .route("/api/cluster", get(cluster_info))
         .route("/api/health", get(health))
@@ -194,25 +206,6 @@ pub fn build_router_full(
         .with_state(state)
 }
 
-#[allow(dead_code)]
-pub async fn serve(
-    store: Arc<EventStore>,
-    broadcaster: Broadcaster,
-    port: u16,
-    nats_url: Option<String>,
-    resource_monitor: Option<ResourceMonitor>,
-) -> anyhow::Result<()> {
-    serve_with_backend(
-        store,
-        broadcaster,
-        port,
-        nats_url,
-        resource_monitor,
-        "docker".into(),
-    )
-    .await
-}
-
 pub async fn serve_with_backend(
     store: Arc<EventStore>,
     broadcaster: Broadcaster,
@@ -220,8 +213,16 @@ pub async fn serve_with_backend(
     nats_url: Option<String>,
     resource_monitor: Option<ResourceMonitor>,
     backend: String,
+    alert_engine: Option<AlertEngine>,
 ) -> anyhow::Result<()> {
-    let app = build_router_full(store, broadcaster, nats_url, resource_monitor, backend);
+    let app = build_router_full(
+        store,
+        broadcaster,
+        nats_url,
+        resource_monitor,
+        backend,
+        alert_engine,
+    );
 
     let addr = format!("0.0.0.0:{port}");
     info!(addr = %addr, "Dashboard API + WebSocket listening");
@@ -615,6 +616,27 @@ async fn project_stats(
     state
         .store
         .get_project_stats(&project_id)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Get cost summary across all projects.
+#[utoipa::path(
+    get,
+    path = "/api/costs",
+    tag = "costs",
+    responses(
+        (status = 200, description = "Cost summary", body = crate::store::CostSummary),
+        (status = 500, description = "Internal server error")
+    )
+)]
+async fn cost_summary(
+    State(state): State<AppState>,
+) -> Result<Json<crate::store::CostSummary>, (StatusCode, String)> {
+    state
+        .store
+        .get_cost_summary()
         .await
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -1069,6 +1091,29 @@ async fn list_task_events(
     state
         .store
         .get_task_events(&id, 200)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// List log entries for a specific task.
+#[utoipa::path(
+    get,
+    path = "/api/tasks/{id}/logs",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task ID")),
+    responses(
+        (status = 200, description = "List of log entries for this task", body = Vec<crate::store::LogEntry>),
+        (status = 500, description = "Internal server error")
+    )
+)]
+async fn list_task_logs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<crate::store::LogEntry>>, (StatusCode, String)> {
+    state
+        .store
+        .get_task_logs(&id, 500)
         .await
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -1558,9 +1603,23 @@ async fn cluster_info(
     State(state): State<AppState>,
 ) -> Result<Json<crate::cluster::ClusterInfo>, (StatusCode, String)> {
     let info = if state.backend == "k8s" {
-        crate::cluster::get_cluster_info_k8s().await
+        #[cfg(feature = "k8s")]
+        {
+            crate::cluster::get_cluster_info_k8s().await
+        }
+        #[cfg(not(feature = "k8s"))]
+        {
+            Err(anyhow::anyhow!("K8s support not compiled"))
+        }
     } else {
-        crate::cluster::get_cluster_info_docker().await
+        #[cfg(feature = "docker")]
+        {
+            crate::cluster::get_cluster_info_docker().await
+        }
+        #[cfg(not(feature = "docker"))]
+        {
+            Err(anyhow::anyhow!("Docker support not compiled"))
+        }
     };
     info.map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -1590,6 +1649,46 @@ async fn metrics(
         StatusCode::SERVICE_UNAVAILABLE,
         "No metrics available yet".to_string(),
     ))
+}
+
+// ── Prometheus metrics ───────────────────────────────────────────────────────
+
+/// Prometheus-compatible `/metrics` endpoint that returns metrics in text format.
+async fn prometheus_metrics(State(state): State<AppState>) -> impl IntoResponse {
+    // Build a default (no-op) monitor when the real one is not configured so we
+    // can still emit task-level metrics.
+    let default_monitor;
+    let monitor = match state.resource_monitor.as_ref() {
+        Some(m) => m,
+        None => {
+            default_monitor = ResourceMonitor::new();
+            &default_monitor
+        }
+    };
+
+    let body = crate::metrics::render_metrics(&state.store, monitor).await;
+
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+}
+
+// ── Alerts ───────────────────────────────────────────────────────────────────
+
+/// List recent fired alerts from the in-memory ring buffer.
+async fn list_alerts(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<crate::alerting::Alert>>, (StatusCode, String)> {
+    let engine = state.alert_engine.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Alert engine not enabled".to_string(),
+    ))?;
+    Ok(Json(engine.recent_alerts().await))
 }
 
 // ── Agent kill ───────────────────────────────────────────────────────────────

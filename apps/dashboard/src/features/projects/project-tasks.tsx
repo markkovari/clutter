@@ -4,7 +4,9 @@ import { Button, Input, cn } from "@clutter/ui";
 import { STATUS_GROUPS } from "@clutter/types";
 import type { Task } from "@clutter/types";
 import { useProjectTasks, useAddProjectTask, useCollapsibleGroups } from "@/hooks/use-projects";
+import { useStats } from "@/hooks/use-stats";
 import { TaskCard } from "@/features/tasks/task-card";
+import { SummaryCards } from "@/features/tasks/summary-cards";
 import { TemplatePicker } from "@/features/tasks/template-picker";
 import { ProjectStatsBar } from "./project-stats-bar";
 
@@ -25,8 +27,16 @@ export function ProjectTasks({ projectId, selectedTaskId, onOpenTask }: ProjectT
   const tasks = useProjectTasks(projectId);
   const addTask = useAddProjectTask(projectId);
   const { collapsed, toggle } = useCollapsibleGroups();
+  const { stats } = useStats();
   const [newTaskDesc, setNewTaskDesc] = useState("");
   const [maxTurns, setMaxTurns] = useState("30");
+
+  const counts = {
+    open: tasks.filter((t) => t.status === "open").length,
+    active: tasks.filter((t) => ["claimed", "in_progress"].includes(t.status)).length,
+    done: tasks.filter((t) => t.status === "done").length,
+    failed: tasks.filter((t) => t.status === "failed").length,
+  };
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -38,6 +48,9 @@ export function ProjectTasks({ projectId, selectedTaskId, onOpenTask }: ProjectT
 
   return (
     <div>
+      {/* Summary cards with success rate and avg duration */}
+      <SummaryCards counts={counts} stats={stats} />
+
       {/* Project stats */}
       <div className="mb-4">
         <ProjectStatsBar projectId={projectId} />

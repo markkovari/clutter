@@ -11,40 +11,49 @@ path = "src/main.rs"
 name = "clutter_control_plane"
 path = "src/lib.rs"
 
+[features]
+default = ["docker", "k8s"]
+docker = ["dep:bollard"]
+k8s = ["dep:kube", "dep:k8s-openapi"]
+
 [dependencies]
-tokio = { version = "1", features = ["full"] }
-bollard = "0.18"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-clap = { version = "4", features = ["derive", "env"] }
-anyhow = "1"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tar = "0.4"
-futures-util = "0.3"
-async-nats = "0.38"
-surrealdb = { version = "2", features = ["kv-mem", "kv-surrealkv"] }
-chrono = { version = "0.4", features = ["serde"] }
-axum = { version = "0.7", features = ["ws"] }
-utoipa = { version = "5", features = ["axum_extras", "chrono"] }
-utoipa-axum = "0.2"
-http = "1"
-tower-http = { version = "0.5", features = ["cors", "fs"] }
-tokio-tungstenite = "0.21"
+clutter-core = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "signal", "process"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+chrono = { workspace = true }
+reqwest = { workspace = true }
+async-nats = { workspace = true }
+clap = { workspace = true }
+futures-util = { workspace = true }
 
-# Kubernetes
-kube = { version = "0.97", features = ["runtime", "derive"] }
-k8s-openapi = { version = "0.23", features = ["v1_31"] }
+# Web / API
+axum = { workspace = true }
+utoipa = { workspace = true }
+utoipa-axum = { workspace = true }
+http = { workspace = true }
+tower-http = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tokio-stream = { workspace = true }
 
-# Broadcast channel for dashboard WebSocket
-tokio-stream = { version = "0.1", features = ["sync"] }
+# Storage
+surrealdb = { workspace = true, features = ["kv-mem"] }
 
-uuid = { version = "1", features = ["v4"] }
-tempfile = "3"
-sysinfo = "0.33"
-reqwest = { version = "0.12", features = ["json"] }
-openssl = { version = "0.10", features = ["vendored"] }
+# Docker (feature-gated)
+bollard = { workspace = true, optional = true }
 
+# Kubernetes (feature-gated)
+kube = { workspace = true, optional = true }
+k8s-openapi = { workspace = true, optional = true }
+
+# Infrastructure
+tar = { workspace = true }
+uuid = { workspace = true }
+tempfile = { workspace = true }
+sysinfo = { workspace = true }
 [dev-dependencies]
 tower = { version = "0.4", features = ["util"] }
-tempfile = "3"
+tempfile = { workspace = true }

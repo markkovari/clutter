@@ -34,7 +34,7 @@ impl EventStore {
         Ok(Self { db })
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code)] // used via lib.rs in integration tests
     /// Connect to a file-backed SurrealDB instance (for testing).
     ///
     /// Creates a temporary directory and opens a `surrealkv://` database there.
@@ -110,6 +110,13 @@ impl EventStore {
             "DEFINE FIELD IF NOT EXISTS name ON templates TYPE string",
             "DEFINE FIELD IF NOT EXISTS description ON templates TYPE string",
             "DEFINE FIELD IF NOT EXISTS created_at ON templates TYPE datetime",
+            // Logs
+            "DEFINE TABLE IF NOT EXISTS logs SCHEMAFULL",
+            "DEFINE FIELD IF NOT EXISTS agent_id ON logs TYPE string",
+            "DEFINE FIELD IF NOT EXISTS task_id ON logs TYPE string",
+            "DEFINE FIELD IF NOT EXISTS lines ON logs TYPE array<string>",
+            "DEFINE FIELD IF NOT EXISTS lines.* ON logs TYPE string",
+            "DEFINE FIELD IF NOT EXISTS timestamp ON logs TYPE datetime",
         ];
 
         for stmt in &stmts {
@@ -257,6 +264,16 @@ impl EventStore {
             .map(|k| k.len() as u32)
             .unwrap_or(0);
 
+        let success_rate_24h = self.success_rate_24h().await.unwrap_or(0.0);
+        let avg_duration_secs = self.avg_duration_secs().await.unwrap_or(0.0);
+        let failure_stages = self
+            .failure_stage_breakdown()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(stage, count)| FailureStage { stage, count })
+            .collect();
+
         Ok(Stats {
             tasks_total: tasks.len() as u32,
             tasks_open: open,
@@ -267,6 +284,9 @@ impl EventStore {
             events_total,
             failures_24h,
             knowledge_total,
+            success_rate_24h,
+            avg_duration_secs,
+            failure_stages,
         })
     }
 
@@ -343,6 +363,58 @@ impl EventStore {
         Ok(events)
     }
 
+    /// Percentage of tasks that completed successfully in the last 24 hours.
+    ///
+    /// Returns 0-100. If there are no done or failed tasks in the window, returns 0.
+    pub async fn success_rate_24h(&self) -> Result<f64> {
+        let tasks = self.list_tasks(None).await?;
+        let cutoff = chrono::Utc::now() - chrono::Duration::hours(24);
+        let mut done = 0u64;
+        let mut failed = 0u64;
+        for t in &tasks {
+            if t.updated_at >= cutoff {
+                match t.status {
+                    TaskStatus::Done => done += 1,
+                    TaskStatus::Failed => failed += 1,
+                    _ => {}
+                }
+            }
+        }
+        let total = done + failed;
+        if total == 0 {
+            return Ok(0.0);
+        }
+        Ok((done as f64 / total as f64) * 100.0)
+    }
+
+    /// Breakdown of failure counts by pipeline stage in the last 24 hours.
+    pub async fn failure_stage_breakdown(&self) -> Result<Vec<(String, u64)>> {
+        let failures = self.get_recent_failures(24).await?;
+        let mut map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        for f in &failures {
+            *map.entry(f.stage.clone()).or_insert(0) += 1;
+        }
+        let mut result: Vec<(String, u64)> = map.into_iter().collect();
+        result.sort_by_key(|item| std::cmp::Reverse(item.1));
+        Ok(result)
+    }
+
+    /// Average duration in seconds across all completed (done) tasks.
+    ///
+    /// Returns 0.0 if no tasks have completed.
+    pub async fn avg_duration_secs(&self) -> Result<f64> {
+        let tasks = self.list_tasks(None).await?;
+        let completed: Vec<&Task> = tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Done && t.duration_secs > 0)
+            .collect();
+        if completed.is_empty() {
+            return Ok(0.0);
+        }
+        let total: u64 = completed.iter().map(|t| t.duration_secs as u64).sum();
+        Ok(total as f64 / completed.len() as f64)
+    }
+
     /// Get all events, ordered by timestamp descending.
     pub async fn get_all_events(&self, limit: usize) -> Result<Vec<PipelineEvent>> {
         let mut result = self
@@ -354,6 +426,46 @@ impl EventStore {
 
         let events: Vec<PipelineEvent> = result.take(0).context("Failed to deserialize events")?;
         Ok(events)
+    }
+
+    // ── Logs ──────────────────────────────────────────────────────────────────
+
+    /// Store agent log lines for a task.
+    pub async fn store_agent_log(
+        &self,
+        agent_id: &str,
+        task_id: &str,
+        lines: &[String],
+    ) -> Result<()> {
+        self.db
+            .query(
+                "CREATE logs SET
+                    agent_id = $agent_id,
+                    task_id = $task_id,
+                    lines = $lines,
+                    timestamp = time::now()",
+            )
+            .bind(("agent_id", agent_id.to_string()))
+            .bind(("task_id", task_id.to_string()))
+            .bind(("lines", lines.to_vec()))
+            .await
+            .context("Failed to store agent log")?;
+        Ok(())
+    }
+
+    /// Get logs for a specific task, ordered by timestamp ascending.
+    pub async fn get_task_logs(&self, task_id: &str, limit: usize) -> Result<Vec<LogEntry>> {
+        let mut result = self
+            .db
+            .query(
+                "SELECT * FROM logs WHERE task_id = $task_id ORDER BY timestamp ASC LIMIT $limit",
+            )
+            .bind(("task_id", task_id.to_string()))
+            .bind(("limit", limit))
+            .await
+            .context("Failed to query task logs")?;
+        let logs: Vec<LogEntry> = result.take(0).context("Failed to deserialize logs")?;
+        Ok(logs)
     }
 
     // ── Tasks ─────────────────────────────────────────────────────────────────
@@ -463,8 +575,8 @@ impl EventStore {
     }
 
     /// Mark a task as in_progress.
+    #[allow(dead_code)] // used via lib.rs in integration tests
     pub async fn start_task(&self, task_id: &str, agent_id: &str) -> Result<()> {
-        // Inline string values; use time::now() for datetime (kv-mem rejects string datetime literals)
         let agent_escaped = agent_id.replace('\'', "\\'");
         let q = format!(
             "UPDATE tasks SET status = 'in_progress', claimed_by = '{agent_escaped}', updated_at = time::now() WHERE meta::id(id) = '{task_id}'"
@@ -828,6 +940,12 @@ impl EventStore {
         let total_duration: u32 = tasks.iter().map(|t| t.duration_secs).sum();
         let avg_duration = total_duration.checked_div(done).unwrap_or(0);
 
+        let cost_per_hour: f64 = std::env::var("CLUTTER_COST_PER_HOUR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.50);
+        let estimated_cost_usd = total_duration as f64 * cost_per_hour / 3600.0;
+
         Ok(ProjectStats {
             tasks_total: tasks.len() as u32,
             tasks_open: open,
@@ -837,6 +955,47 @@ impl EventStore {
             knowledge_count,
             total_duration_secs: total_duration,
             avg_duration_secs: avg_duration,
+            estimated_cost_usd,
+        })
+    }
+
+    /// Get a cost summary across all projects.
+    pub async fn get_cost_summary(&self) -> Result<CostSummary> {
+        let cost_per_hour: f64 = std::env::var("CLUTTER_COST_PER_HOUR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.50);
+
+        let projects = self.list_projects().await?;
+        let mut by_project = Vec::new();
+        let mut total_compute_secs: u64 = 0;
+
+        for project in &projects {
+            let pid = match &project.id {
+                Some(id) => id.clone(),
+                None => continue,
+            };
+            let tasks = self.list_project_tasks(&pid).await?;
+            let compute_secs: u64 = tasks.iter().map(|t| t.duration_secs as u64).sum();
+            let task_count = tasks.len() as u64;
+            let estimated_cost_usd = compute_secs as f64 * cost_per_hour / 3600.0;
+            total_compute_secs += compute_secs;
+
+            by_project.push(ProjectCost {
+                project_id: pid,
+                project_name: project.name.clone(),
+                compute_secs,
+                estimated_cost_usd,
+                task_count,
+            });
+        }
+
+        let total_estimated_cost_usd = total_compute_secs as f64 * cost_per_hour / 3600.0;
+
+        Ok(CostSummary {
+            total_compute_secs,
+            total_estimated_cost_usd,
+            by_project,
         })
     }
 
@@ -974,6 +1133,23 @@ pub struct ProjectStats {
     pub knowledge_count: u32,
     pub total_duration_secs: u32,
     pub avg_duration_secs: u32,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ProjectCost {
+    pub project_id: String,
+    pub project_name: String,
+    pub compute_secs: u64,
+    pub estimated_cost_usd: f64,
+    pub task_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct CostSummary {
+    pub total_compute_secs: u64,
+    pub total_estimated_cost_usd: f64,
+    pub by_project: Vec<ProjectCost>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -988,6 +1164,20 @@ pub struct TaskTemplate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct LogEntry {
+    pub agent_id: String,
+    pub task_id: String,
+    pub lines: Vec<String>,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct FailureStage {
+    pub stage: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Stats {
     pub tasks_total: u32,
     pub tasks_open: u32,
@@ -998,6 +1188,12 @@ pub struct Stats {
     pub events_total: u32,
     pub failures_24h: u32,
     pub knowledge_total: u32,
+    /// Percentage of tasks completed successfully in the last 24 hours.
+    pub success_rate_24h: f64,
+    /// Average duration in seconds across all completed tasks.
+    pub avg_duration_secs: f64,
+    /// Which pipeline stages fail most often in the last 24 hours.
+    pub failure_stages: Vec<FailureStage>,
 }
 
 use serde::{Deserialize, Serialize};

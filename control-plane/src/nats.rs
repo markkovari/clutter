@@ -103,6 +103,13 @@ pub async fn subscribe_store_and_broadcast(
                 let payload = String::from_utf8_lossy(&msg.payload);
                 match serde_json::from_str::<LogMessage>(&payload) {
                     Ok(log_msg) => {
+                        if let Err(e) = store.store_agent_log(
+                            &log_msg.agent_id,
+                            &log_msg.task_id,
+                            &log_msg.lines,
+                        ).await {
+                            error!("Failed to store agent log: {e}");
+                        }
                         let _ = broadcaster.send(WsEvent::SystemLog {
                             agent_id: log_msg.agent_id,
                             task_id: log_msg.task_id,
@@ -146,18 +153,4 @@ pub async fn publish_task_available(nats_url: &str, task_id: &str) -> Result<()>
         .await
         .context("Failed to publish tasks.available")?;
     Ok(())
-}
-
-#[allow(dead_code)]
-/// Subscribe to `tasks.available` and return the next message payload.
-/// Used by agent workers to wake up when a new task is enqueued.
-pub async fn wait_for_task(client: &Client) -> Result<String> {
-    let mut sub = client
-        .subscribe("tasks.available")
-        .await
-        .context("Failed to subscribe to tasks.available")?;
-    if let Some(msg) = sub.next().await {
-        return Ok(String::from_utf8_lossy(&msg.payload).into_owned());
-    }
-    anyhow::bail!("tasks.available subscription ended unexpectedly")
 }

@@ -149,6 +149,31 @@ export interface ClusterAgent {
   started_at: string | null;
 }
 
+export interface Alert {
+  id: string;
+  severity: "warn" | "critical";
+  rule_name: string;
+  message: string;
+  fired_at: string;
+}
+
+export interface StatsResponse {
+  success_rate_24h: number;
+  avg_duration_secs: number;
+  failure_stages: { stage: string; count: number }[];
+}
+
+export interface CostBreakdown {
+  project_id: string;
+  project_name: string;
+  estimated_cost: number;
+}
+
+export interface CostsResponse {
+  total_estimated_cost: number;
+  projects: CostBreakdown[];
+}
+
 export type TaskStatus = Task["status"];
 
 export interface TaskCounts {
